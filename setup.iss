@@ -1,6 +1,10 @@
 ; Backdrop installer (Inno Setup 6.7.3). Per-user, no admin: installs to %LOCALAPPDATA%\Programs\Backdrop.
 ; Replaces an earlier install under the old name (VidWall), keeping the chosen wallpaper.
-#define AppVer "1.5.0"
+; One installer per architecture: ISCC /DArch=x64 or /DArch=arm64 (build.bat does both), packaging out\<Arch>\backdrop.exe.
+#define AppVer "1.5.1"
+#ifndef Arch
+  #define Arch "x64"
+#endif
 
 [Setup]
 AppId={{B3D7A1C4-2E9F-4B6A-8C51-7A0E6F2D9B13}
@@ -13,11 +17,16 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
 PrivilegesRequired=lowest
+#if Arch == "arm64"
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 MinVersion=10.0.17763
 OutputDir=dist
-OutputBaseFilename=Backdrop-Setup-{#AppVer}
+OutputBaseFilename=Backdrop-Setup-{#AppVer}-{#Arch}
 SetupIconFile=backdrop.ico
 UninstallDisplayIcon={app}\backdrop.exe
 UninstallDisplayName=Backdrop
@@ -30,15 +39,26 @@ VersionInfoVersion={#AppVer}
 VersionInfoDescription=Backdrop setup
 
 [Files]
-Source: "backdrop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "out\{#Arch}\backdrop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
-; Remove only files shipped by 1.3/1.4. Personal widgets/settings are preserved.
+; Upgrading from 1.3/1.4: remove the old app / widgets process and its files. Widgets the user wrote
+; (%LOCALAPPDATA%\Backdrop\widgets) are theirs and stay until Backdrop is uninstalled.
 Type: files; Name: "{app}\backdrop-ui.exe"
 Type: files; Name: "{app}\sciter.dll"
 Type: filesandordirs; Name: "{app}\ui"
 Type: filesandordirs; Name: "{app}\widgets"
+Type: files; Name: "{localappdata}\Backdrop\widgets.log"
+
+[Registry]
+; ...and the settings only that app read (ValueType none: delete, write nothing)
+Root: HKCU; Subkey: "Software\Backdrop\Widgets"; ValueType: none; Flags: deletekey
+Root: HKCU; Subkey: "Software\Backdrop"; ValueName: "WidgetsEnabled"; ValueType: none; Flags: deletevalue
+Root: HKCU; Subkey: "Software\Backdrop"; ValueName: "WidgetsAtLogin"; ValueType: none; Flags: deletevalue
+Root: HKCU; Subkey: "Software\Backdrop"; ValueName: "GridSize"; ValueType: none; Flags: deletevalue
+Root: HKCU; Subkey: "Software\Backdrop"; ValueName: "ArrangeFree"; ValueType: none; Flags: deletevalue
+Root: HKCU; Subkey: "Software\Backdrop"; ValueName: "ArrangeGuides"; ValueType: none; Flags: deletevalue
 
 [Icons]
 Name: "{userprograms}\Backdrop"; Filename: "{app}\backdrop.exe"; Comment: "Wallpaper, filters and blur (opens the tray menu)"
@@ -118,7 +138,7 @@ end;
 
 function InitializeSetup(): Boolean;
 begin
-  CloseByClass('BackdropUI');   // the app / widgets process holds sciter.dll open
+  CloseByClass('BackdropUI');   // a 1.3/1.4 app / widgets process holds sciter.dll open
   CloseByClass('BackdropMain');
   Result := True;
 end;

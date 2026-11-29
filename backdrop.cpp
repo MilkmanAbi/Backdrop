@@ -837,18 +837,7 @@ static void DeleteTreeFiles(const wchar_t* dir) {
     RemoveDirectoryW(dir);
 }
 
-static void CloseUI() {   // stop the legacy 1.3/1.4 UI during upgrade/uninstall
-    HWND o = FindWindowW(L"BackdropUI", nullptr);
-    if (!o) return;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(o, &pid);
-    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
-    PostMessageW(o, WM_CLOSE, 0, 0);
-    if (p) { WaitForSingleObject(p, 5000); CloseHandle(p); }
-}
-
 static void CloseRunningCopy() {
-    CloseUI();
     HWND o = FindWindowW(L"BackdropMain", nullptr);
     if (!o) return;
     DWORD pid = 0;
@@ -908,7 +897,6 @@ static void UninstallFromMenu() {
     ExePath(unins);
     if (wchar_t* s = wcsrchr(unins, L'\\')) wcscpy_s(s + 1, MAX_PATH - (s + 1 - unins), L"unins000.exe");
     CancelJob();
-    CloseUI();
     if (Exists(unins)) {   // the installer's uninstaller (it calls /uninstall, then deletes the files)
         CloseHandle(g_mutex);
         g_mutex = nullptr;

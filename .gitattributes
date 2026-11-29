@@ -1,0 +1,2 @@
+# cmd.exe can misread labels (call :one) in LF-only batch files
+*.bat text eol=crlf

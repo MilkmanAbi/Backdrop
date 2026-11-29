@@ -13,27 +13,23 @@ One small native exe (~450 KB). No admin rights, no background services, no netw
 
 <p align="center"><img src="docs/colour-filter.png" width="380" alt="Backdrop's colour filter window"></p>
 
-## 1.5.0: back to the tray
+## 1.5.1
 
-The small 1.2.0 experience is back: no settings app, widgets, Sciter DLL or second process.
-Existing wallpaper, filter, intensity, fit and schedule settings are retained on upgrade.
-The native **Colour filters…** panel remains, with live previews, scheduling and a blur slider.
-
-- **Blur:** toggle in the tray or with **Win + Alt + Z** (a free fallback shortcut is shown if needed).
-  Adjust strength in the native filter panel. It always starts off, keeps the pointer sharp,
-  and leaves screenshots/screen shares unblurred. Requires Windows 10 2004+.
-- **Desktop compatibility:** initialize the raised desktop even when WorkerW already exists,
-  and repair wallpaper layer order after Explorer recreates its wallpaper child.
-- **Conversion:** retry software decoding as well as encoding, isolate cancelled jobs' temporary
-  files, and preserve the destination on cancellation or failure.
+- **Blur no longer flickers.** Windows marks every captured frame as "protected content" while any window that's
+  hidden from screen capture is on screen, Backdrop's own blur layer included. Backdrop read that as DRM video, stepped
+  aside, came back, and repeated that at the refresh rate. The flag is now only trusted while the blur layer is hidden.
+- **Native ARM64 build** for Snapdragon and other Windows on ARM PCs, next to the x64 one.
+- **Leftovers from 1.3/1.4 are cleaned up on upgrade:** the old app and widgets files, and the settings only they used.
 
 ## Install
 
-1. Download **`Backdrop-Setup-1.5.0.exe`** from [Releases](https://github.com/MilkmanAbi/Backdrop/releases/latest).
+1. Download the installer for your PC from [Releases](https://github.com/MilkmanAbi/Backdrop/releases/latest):
+   **`Backdrop-Setup-1.5.1-x64.exe`** for Intel and AMD, **`Backdrop-Setup-1.5.1-arm64.exe`** for Snapdragon and other
+   ARM PCs. Not sure? Settings → System → About → *System type* says x64 or ARM.
 2. Run it. Windows will probably show a blue **"Windows protected your PC"** screen. Click **More info**, then **Run anyway**. That screen appears for any app that isn't code-signed, which costs money every year; it doesn't mean anything was found.
 3. Backdrop appears next to the clock, asks you to pick a video or GIF, and from then on starts by itself every time you sign in.
 
-No admin rights needed. It installs just for you, to `%LOCALAPPDATA%\Programs\Backdrop`. Requires 64-bit Windows 10 (1809) or Windows 11.
+No admin rights needed. It installs just for you, to `%LOCALAPPDATA%\Programs\Backdrop`. Requires 64-bit Windows 10 (1809) or Windows 11, x64 or ARM64.
 
 ### If Windows says "Smart App Control blocked an app"
 
@@ -74,6 +70,7 @@ Click the tray icon:
 |---|---|
 | **Colour filter: Sepia 70%** | Turns the filter on or off. The shortcut **Win + Alt + C** works anywhere. If another app already uses it, Backdrop picks a free one and shows it in the menu. |
 | **Colour filters…** | Opens the filter window: pick a filter, drag the slider, and see it live on the whole screen. |
+| **Blur** | A slight blur over the whole screen, on top of any filter. The shortcut **Win + Alt + Z** works anywhere (a free fallback is shown if it's taken). Set the strength in the filter window. It always starts off, keeps the pointer sharp, and leaves screenshots and screen shares sharp. Needs Windows 10 2004 or newer. |
 | **Show desktop icons** | Hides or shows all your desktop icons in one click, for a clean screen or some privacy. The shortcut **Win + Alt + H** works anywhere. It flips Windows' own setting (the same as right-click → View → Show desktop icons), so it's remembered after a restart. |
 | **Video wallpaper on** | Turns the wallpaper on or off. When off, it unloads completely and uses about 9 MB of RAM. |
 | **Choose video or GIF…** | MP4, MOV, AVI, MKV, WMV, GIF (including transparent ones) and WebP (including animated ones). |
@@ -103,12 +100,13 @@ Filters use Windows' own full-screen colour transform, the same one Windows' bui
 
 ## Build from source
 
-Needs Visual Studio 2022 or 2026 with the C++ workload, and CMake. [Inno Setup 6](https://jrsoftware.org/isinfo.php) is only needed for the installer.
+Needs Visual Studio 2026 with the C++ workload and its x64 and ARM64 build tools, and CMake. [Inno Setup 6](https://jrsoftware.org/isinfo.php) is only needed for the installers. Either kind of PC builds both.
 
 ```bat
-get_libwebp.bat   :: once: fetches and builds libwebp (animated WebP support)
-build.bat         :: backdrop.exe and dist\Backdrop-Setup-1.5.0.exe (requires Inno Setup)
-build.bat exe     :: backdrop.exe only
+get_libwebp.bat       :: once: fetches and builds libwebp (animated WebP support) for x64 and ARM64
+build.bat             :: out\x64\ and out\arm64\backdrop.exe, then dist\Backdrop-Setup-1.5.1-x64.exe and -arm64.exe
+build.bat exe         :: both backdrop.exe only
+build.bat exe arm64   :: one architecture only
 ```
 
 | File | What's in it |
@@ -123,7 +121,7 @@ build.bat exe     :: backdrop.exe only
 ## Validation
 
 See [tests/README.md](tests/README.md) for native media regression tests and the release test report.
-The installer is built with Inno Setup 6; `build.bat exe` builds just the tray executable.
+The installers are built with Inno Setup 6; `build.bat exe` builds just the tray executables.
 
 ## Licence
 

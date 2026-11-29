@@ -447,7 +447,13 @@ static void Acquire(BlurGpu& g, Out& o, UINT timeout, DWORD now) {
             }
             o.fresh = false;
         }
-        o.masked = fi.ProtectedContentMaskedOut != FALSE;   // DRM video shows black in the copy: step aside for it
+        // DRM video shows black in the copy: step aside for it. But Windows also raises this flag for any window that's
+        // excluded from capture, our own overlay included (every frame while it's up, on Windows 11 26H1 at least),
+        // so while the overlay is shown the flag says nothing about DRM. Trusting it then hid the overlay, the next
+        // frame came back clean, it showed again, and so on: the blur flickered at the frame rate. Only frames taken
+        // while the overlay is hidden can tell. DRM video that starts while the blur is up stays a blurred black patch.
+        if (!o.shown) o.masked = fi.ProtectedContentMaskedOut != FALSE;
+        else o.masked = false;
         o.lastFrame = now;
     }
     o.dup->ReleaseFrame();
