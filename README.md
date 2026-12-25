@@ -1,4 +1,6 @@
-# Fishy
+# Backdrop
+
+> Just so you know, I made this literally just for myself. Claude coded most of it, tbh, I just needed to make my laptop not burn my retinas, wanted colour filters. Eh. 
 
 https://github.com/user-attachments/assets/982a6081-589e-4bf8-a705-9a0f701e1d26
 
