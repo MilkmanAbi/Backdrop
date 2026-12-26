@@ -1,7 +1,7 @@
 ; Backdrop installer (Inno Setup 6.7.3). Per-user, no admin: installs to %LOCALAPPDATA%\Programs\Backdrop.
 ; Replaces an earlier install under the old name (VidWall), keeping the chosen wallpaper.
 ; One installer per architecture: ISCC /DArch=x64 or /DArch=arm64 (build.bat does both), packaging out\<Arch>\backdrop.exe.
-#define AppVer "1.5.1"
+#define AppVer "2.0.0"
 #ifndef Arch
   #define Arch "x64"
 #endif

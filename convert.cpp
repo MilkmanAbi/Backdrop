@@ -50,10 +50,16 @@ static void Msg(wchar_t* e, size_t n, const wchar_t* f, ...) {
 static int Even(double v) { int i = int(v + 0.5) & ~1; return i < 2 ? 2 : i; }
 
 void BakedSize(int w, int h, int sw, int sh, Fit fit, int* ow, int* oh) {
-    double W, H;
-    if (fit == FIT_FIT) { double s = std::min(double(sw) / w, double(sh) / h); W = w * s; H = h * s; }
-    else if (fit == FIT_CENTER) { W = std::min(w, sw); H = std::min(h, sh); }
-    else { W = sw; H = sh; }
+    double W, H, dW, dH;   // the part of the source that's shown, in its own pixels; the area it fills on screen
+    if (fit == FIT_FIT) { double s = std::min(double(sw) / w, double(sh) / h); W = w; H = h; dW = w * s; dH = h * s; }
+    else if (fit == FIT_CENTER) { dW = W = std::min(w, sw); dH = H = std::min(h, sh); }
+    else if (fit == FIT_FILL) { double s = std::max(double(sw) / w, double(sh) / h); W = sw / s; H = sh / s; dW = sw; dH = sh; }
+    else { W = w; H = h; dW = sw; dH = sh; }
+    W = std::min(W, dW);
+    H = std::min(H, dH);
+    // small clips: up to 1280 pixels, so H.264's halved colour resolution and block size don't show
+    double up = std::min({1280.0 / std::max(W, H), dW / W, dH / H});
+    if (up > 1) { W *= up; H *= up; }
     // H.264 level 5.1/5.2 (what hardware encoders/decoders take): <= 4096 per side, <= 36864 macroblocks
     double k = std::min({1.0, 4096.0 / W, 4096.0 / H, std::sqrt(9437184.0 / (W * H))});
     *ow = Even(W * k);
@@ -577,9 +583,10 @@ struct Encoder {
     }
 };
 
-static UINT Bitrate(int w, int h, double fps) {
+static UINT Bitrate(int w, int h, double fps, int sw, int sh) {
     // generous at 24-30 fps (wallpapers are looked at up close), sub-linear above: 2.5K60 ~19 Mbps instead of ~37
     double bps = double(w) * h * 0.12 * std::sqrt(std::clamp(fps, 10.0, 60.0) * 24.0);
+    if (double(w) * h < 0.7 * sw * sh) bps *= 1.6;   // gets enlarged on screen, and so would compression artefacts
     return UINT(std::clamp(bps, 2e6, 60e6));
 }
 
@@ -614,7 +621,7 @@ static HRESULT ConvertImage(ConvertGpu& g, Kind k, const ConvertArgs& a, const w
     reps = std::max<size_t>(1, std::min(reps, 6000 / frames));
     double fps = still ? 1.0 : frames * 1000.0 / double(total);
     Encoder enc;
-    HRESULT hr = enc.Open(g, part, ow, oh, still ? 1 : UINT(std::lround(fps * 1000)), still ? 1 : 1000, Bitrate(ow, oh, fps), hw);
+    HRESULT hr = enc.Open(g, part, ow, oh, still ? 1 : UINT(std::lround(fps * 1000)), still ? 1 : 1000, Bitrate(ow, oh, fps, a.sw, a.sh), hw);
     if (FAILED(hr)) { Msg(err, n, L"The video encoder couldn't start (0x%08X).", hr); return hr; }
 
     std::vector<uint8_t> px(size_t(src->w) * src->h * 4);
@@ -665,7 +672,7 @@ static HRESULT ConvertVideo(ConvertGpu& g, const ConvertArgs& a, const wchar_t* 
     LONGLONG minStep = fps > 60.5 ? 10000000LL / 60 - 20000 : 0;
     LONGLONG frameDur = LONGLONG(10000000.0 * fD / fN);
     Encoder enc;
-    if (FAILED(hr = enc.Open(g, part, ow, oh, fN, fD, Bitrate(ow, oh, double(fN) / fD), hw))) {
+    if (FAILED(hr = enc.Open(g, part, ow, oh, fN, fD, Bitrate(ow, oh, double(fN) / fD, a.sw, a.sh), hw))) {
         Msg(err, n, L"The video encoder couldn't start (0x%08X).", hr);
         return hr;
     }

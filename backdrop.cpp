@@ -2,11 +2,11 @@
 // Tray icon: Colour filter on/off, Colour filters... (filter.cpp / panel.cpp), Video wallpaper on/off, Choose video or GIF...,
 // Fit, Uninstall, Exit. Win+Alt+C (or a fallback combo) toggles the colour filter. Settings in HKCU\Software\Backdrop.
 // Desktop icons on/off (tray menu, Win+Alt+H or a fallback combo, /icons) uses Explorer's own "Show desktop icons" switch.
-// Blur (blur.cpp): a slight whole-screen blur alongside the filter (tray menu, Win+Alt+Z or a fallback combo, /blur); always
+// Blur (blur.cpp): a slight blur of everything but the taskbar, alongside the filter (tray menu, Win+Alt+Z or a fallback combo, /blur); always
 // starts off.
 // Command line: /on /off /toggle /exit /filter /filters /icons /blur (forwarded to the running copy; no argument pops its menu),
 //               /install /uninstall (used by the installer: logon task, cleanup).
-// Media is converted once (convert.cpp) into an H.264 MP4 baked at the display's resolution for the chosen fit;
+// Media is converted once (convert.cpp) into an H.264 MP4 cropped for the chosen fit, never above its own resolution;
 // playback is Media Foundation IMFMediaEngine (hardware decode) -> D3D11 flip swap chain in a window that sits
 // between the desktop icons and the wallpaper.
 #define WIN32_LEAN_AND_MEAN
@@ -21,7 +21,7 @@
 #include <security.h>
 #include <taskschd.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_3.h>
 #include <mfapi.h>
 #include <mfmediaengine.h>
 #include <wrl/client.h>
@@ -65,20 +65,24 @@ using Microsoft::WRL::ComPtr;
 #define LOG(...) do {} while (0)
 #endif
 
-enum : UINT { WM_TRAY = WM_APP + 1, WM_SHOWMENU, WM_MFERROR, WM_SETSTATE, WM_CONVPROG, WM_CONVDONE, WM_CHOOSE, WM_BLURFAIL };   // WM_SETSTATE: 0 off, 1 on, 2 toggle, 3 exit, 4 filter toggle, 5 filter window, 6 desktop icons toggle, 7 blur toggle
-enum : UINT { ID_TOGGLE = 1, ID_CHOOSE, ID_EXIT, ID_UNINSTALL, ID_CANCEL, ID_FILTER, ID_FILTERS, ID_ICONS, ID_BLUR, ID_FIT0 = 20 };
+enum : UINT { WM_TRAY = WM_APP + 1, WM_SHOWMENU, WM_MFERROR, WM_SETSTATE, WM_CONVPROG, WM_CONVDONE, WM_CHOOSE, WM_BLURFAIL, WM_VIDINFO };   // WM_SETSTATE: 0 off, 1 on, 2 toggle, 3 exit, 4 filter toggle, 5 filter window, 6 desktop icons toggle, 7 blur toggle
+enum : UINT { ID_TOGGLE = 1, ID_CHOOSE, ID_EXIT, ID_UNINSTALL, ID_CANCEL, ID_FILTER, ID_FILTERS, ID_ICONS, ID_BLUR, ID_DEEP, ID_FIT0 = 20 };
 enum : int { HK_FILTER = 1, HK_ICONS, HK_BLUR };
 static const wchar_t* g_iconsKeyName = nullptr;   // shortcut that toggles desktop icons, if one could be registered
-enum : UINT_PTR { T_WATCH = 1, T_PIN };
-static const DWORD CONVERTER_VERSION = 1;   // bump to invalidate every cached conversion
+enum : UINT_PTR { T_WATCH = 1, T_PIN, T_UNLOAD };
+static const DWORD CONVERTER_VERSION = 2;   // bump to invalidate every cached conversion
+static const UINT kUnloadMs = 20000;   // paused this long: give the decoder and its frames back (the last frame stays up)
 
 static HINSTANCE g_inst;
 static HANDLE g_mutex;
 static HWND g_main, g_host, g_video, g_parent;
 static UINT g_taskbarCreated;
 static NOTIFYICONDATAW g_nid;
-static bool g_enabled = true, g_locked = false, g_displayOff = false;
-static DWORD g_pinned = 0, g_asked = 0, g_playFor = 0, g_playFit = 0;
+static bool g_enabled = true, g_locked = false, g_displayOff = false, g_saver = false;
+static bool g_unloaded = false;    // paused for a while: no engine, but the window and its last frame are still there
+static bool g_unloadSet = false;   // the unload timer is running or has run for this pause
+static double g_resumeAt = 0;      // where to carry on after that
+static DWORD g_pinned = 0, g_asked = 0, g_playFor = 0, g_playFit = 0, g_playVer = 0;
 static int g_pinTries = 0;
 static wchar_t g_src[MAX_PATH];    // what the user picked
 static wchar_t g_play[MAX_PATH];   // what actually plays (the baked conversion, or the source itself)
@@ -91,10 +95,14 @@ static ComPtr<IMFDXGIDeviceManager> g_dxman;
 static ComPtr<IMFMediaEngine> g_engine;
 static ComPtr<IDXGISwapChain1> g_swap;
 static ComPtr<IDXGIOutput> g_output;
-static UINT g_w, g_h;
+static UINT g_w, g_h;      // swap chain size (see Canvas)
+static UINT g_dw, g_dh;    // the window's size: the whole display
+static DWORD g_vw, g_vh;   // video size, once known
 static std::atomic<bool> g_playing{false};
 static std::atomic<bool> g_redraw{false};   // draw the current frame even while paused (first frame right at attach)
 static std::atomic<bool> g_ready{false};    // engine has a real decoded frame (never present black before that)
+static std::atomic<bool> g_seeking{false};  // jumping to g_resumeAt: frames until then are from the wrong place
+static std::atomic<UINT> g_gen{0};          // which engine an event belongs to
 static HANDLE g_wake;
 
 // ------------------------------------------------------------------ small helpers
@@ -146,6 +154,8 @@ static void LoadSettings() {
     vs = sizeof(DWORD);
     RegGetValueW(HKEY_CURRENT_USER, KEY, L"PlayFit", RRF_RT_REG_DWORD, nullptr, &g_playFit, &vs);
     vs = sizeof(DWORD);
+    RegGetValueW(HKEY_CURRENT_USER, KEY, L"PlayVer", RRF_RT_REG_DWORD, nullptr, &g_playVer, &vs);
+    vs = sizeof(DWORD);
     RegGetValueW(HKEY_CURRENT_USER, KEY, L"Pinned", RRF_RT_REG_DWORD, nullptr, &g_pinned, &vs);
     vs = sizeof(DWORD);
     RegGetValueW(HKEY_CURRENT_USER, KEY, L"Asked", RRF_RT_REG_DWORD, nullptr, &g_asked, &vs);
@@ -161,6 +171,7 @@ static void SaveSettings() {
     RegSetValueExW(k, L"Fit", 0, REG_DWORD, (const BYTE*)&fit, sizeof(fit));
     RegSetValueExW(k, L"PlayFor", 0, REG_DWORD, (const BYTE*)&g_playFor, sizeof(DWORD));
     RegSetValueExW(k, L"PlayFit", 0, REG_DWORD, (const BYTE*)&g_playFit, sizeof(DWORD));
+    RegSetValueExW(k, L"PlayVer", 0, REG_DWORD, (const BYTE*)&g_playVer, sizeof(DWORD));
     RegSetValueExW(k, L"Pinned", 0, REG_DWORD, (const BYTE*)&g_pinned, sizeof(DWORD));
     RegSetValueExW(k, L"Asked", 0, REG_DWORD, (const BYTE*)&g_asked, sizeof(DWORD));
     RegCloseKey(k);
@@ -169,6 +180,8 @@ static void SaveSettings() {
 // ------------------------------------------------------------------ media engine
 struct Notify : IMFMediaEngineNotify {
     LONG ref = 1;
+    const UINT gen;
+    explicit Notify(UINT g) : gen(g) {}
     STDMETHODIMP QueryInterface(REFIID r, void** p) override {
         if (r == __uuidof(IUnknown) || r == __uuidof(IMFMediaEngineNotify)) { *p = this; AddRef(); return S_OK; }
         *p = nullptr;
@@ -177,8 +190,11 @@ struct Notify : IMFMediaEngineNotify {
     STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&ref); }
     STDMETHODIMP_(ULONG) Release() override { LONG r = InterlockedDecrement(&ref); if (!r) delete this; return r; }
     STDMETHODIMP EventNotify(DWORD ev, DWORD_PTR, DWORD) override {
-        if (ev == MF_MEDIA_ENGINE_EVENT_ERROR) PostMessageW(g_main, WM_MFERROR, 0, 0);
-        if (ev == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) { g_ready = true; g_redraw = true; SetEvent(g_wake); }
+        if (gen != g_gen) return S_OK;   // from an engine that's already gone
+        if (ev == MF_MEDIA_ENGINE_EVENT_ERROR) PostMessageW(g_main, WM_MFERROR, gen, 0);
+        if (ev == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA) PostMessageW(g_main, WM_VIDINFO, gen, 0);
+        if (ev == MF_MEDIA_ENGINE_EVENT_SEEKED) g_seeking = false;
+        if ((ev == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY || ev == MF_MEDIA_ENGINE_EVENT_SEEKED) && !g_seeking) { g_ready = true; g_redraw = true; SetEvent(g_wake); }
         return S_OK;
     }
 };
@@ -210,9 +226,14 @@ static void ReleaseD3D() {
     SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));
 }
 
+void TrimMemory() {
+    if (!g_engine) SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));
+}
+
 static void StopEngine() {
     EnterCriticalSection(&g_cs);
     g_playing = false;
+    g_gen++;
     if (g_engine) { g_engine->Shutdown(); g_engine.Reset(); }
     LeaveCriticalSection(&g_cs);
 }
@@ -224,9 +245,13 @@ static const wchar_t* PlayPath() {
     return nullptr;
 }
 
-static bool StartEngine() {
+static bool StartEngine(double from = 0) {
     StopEngine();
     g_ready = false;
+    g_unloaded = false;
+    g_resumeAt = from;
+    g_seeking = from > 0;
+    KillTimer(g_main, T_UNLOAD);
     const wchar_t* path = PlayPath();
     if (!path || !InitD3D()) return false;
     ComPtr<IMFMediaEngineClassFactory> fac;
@@ -234,7 +259,7 @@ static bool StartEngine() {
     ComPtr<IMFMediaEngine> eng;
     if (FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac)))) return false;
     MFCreateAttributes(&at, 3);
-    Notify* n = new Notify;
+    Notify* n = new Notify(g_gen);
     at->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, n);
     n->Release();
     at->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, g_dxman.Get());
@@ -251,6 +276,46 @@ static bool StartEngine() {
     g_engine = eng;
     LeaveCriticalSection(&g_cs);
     return true;
+}
+
+// the swap chain has the video's resolution and the display's shape: one pixel of video is one pixel of swap chain, bars
+// included, and the compositor scales the whole thing up to the display
+static void Canvas(DWORD vw, DWORD vh, UINT W, UINT H, int fit, UINT* cw, UINT* ch) {
+    *cw = W; *ch = H;
+    if (!vw || !vh || fit == FIT_CENTER) return;
+    double sx = double(W) / vw, sy = double(H) / vh;
+    if (fit != FIT_STRETCH) sx = sy = fit == FIT_FILL ? std::max(sx, sy) : std::min(sx, sy);
+    if (sx > 1) *cw = std::max(2u, UINT(W / sx + 0.5));
+    if (sy > 1) *ch = std::max(2u, UINT(H / sy + 0.5));
+}
+
+// the engine has read the file's header (main thread)
+static void VideoInfo() {
+    EnterCriticalSection(&g_cs);
+    if (g_engine) {
+        g_engine->GetNativeVideoSize(&g_vw, &g_vh);
+        ComPtr<IMFMediaEngineEx> ex;
+        if (SUCCEEDED(g_engine.As(&ex))) {
+            ex->EnableTimeUpdateTimer(FALSE);   // a progress event 4 times a second that nobody reads
+            DWORD n = 0;
+            ex->GetNumberOfStreams(&n);
+            for (DWORD i = 0; i < n; i++) {     // muted isn't enough: the sound would still be decoded and played as silence
+                PROPVARIANT v;
+                PropVariantInit(&v);
+                if (SUCCEEDED(ex->GetStreamAttribute(i, MF_MT_MAJOR_TYPE, &v)) && v.vt == VT_CLSID && *v.puuid == MFMediaType_Audio) ex->SetStreamSelection(i, FALSE);
+                PropVariantClear(&v);
+            }
+            ex->ApplyStreamSelections();
+        }
+        if (g_seeking && FAILED(g_engine->SetCurrentTime(g_resumeAt))) g_seeking = false;
+        if (g_swap) {
+            UINT w, h;
+            Canvas(g_vw, g_vh, g_dw, g_dh, g_fit, &w, &h);
+            if ((w != g_w || h != g_h) && SUCCEEDED(g_swap->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0))) { g_w = w; g_h = h; g_redraw = true; }
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    SetEvent(g_wake);
 }
 
 static void SetPlaying(bool play) {
@@ -280,20 +345,40 @@ static bool Layout(DWORD vw, DWORD vh, UINT W, UINT H, int fit, MFVideoNormalize
     return ow >= LONG(W) && oh >= LONG(H);   // covers the whole screen
 }
 
-// render thread: on every vblank, if the engine has a new frame, put it in the swap chain
+// render thread: sleeps until the next video frame is due, then puts it in the swap chain. It doesn't follow the display's
+// refresh rate: a 24 fps video on a 120 Hz display would mean 96 useless wakeups every second.
 static DWORD WINAPI RenderThread(void*) {
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);   // Windows 10 1803+
+    LONGLONG last = -1, step = 0;   // the last frame's time stamp and the time between frames, 100 ns
+    bool waited = false;
+    UINT gen = 0;
     for (;;) {
-        if (!g_playing && !(g_redraw && g_ready)) { WaitForSingleObject(g_wake, 1000); continue; }
+        if (gen != g_gen) { gen = g_gen; last = -1; step = 0; }   // another video
+        if (!g_playing && !(g_redraw && g_ready)) { last = -1; step = 0; WaitForSingleObject(g_wake, INFINITE); continue; }
         ComPtr<IDXGIOutput> out;
+        LONGLONG due = 0;
         EnterCriticalSection(&g_cs);
         out = g_output;
+        if (timer && !waited && last >= 0 && step > 0 && g_engine) due = last + step - LONGLONG(g_engine->GetCurrentTime() * 1e7);
         LeaveCriticalSection(&g_cs);
-        if (!out || FAILED(out->WaitForVBlank())) Sleep(8);
+        waited = false;
+        if (due > 10000 && due < 10000000) {
+            LARGE_INTEGER d;
+            d.QuadPart = -due;
+            waited = SetWaitableTimer(timer, &d, 0, nullptr, nullptr, FALSE) && WaitForSingleObject(timer, 1000) == WAIT_OBJECT_0;
+        }
+        if (!waited && (!out || FAILED(out->WaitForVBlank()))) Sleep(8);   // not started yet, late, or just looped: look again at the next refresh
         EnterCriticalSection(&g_cs);
         LONGLONG pts;
         if (!g_engine || !g_swap) g_redraw = false;
-        bool fresh = g_engine && g_swap && g_engine->OnVideoStreamTick(&pts) == S_OK;
-        if (fresh) g_ready = true;
+        bool fresh = g_engine && g_swap && g_engine->OnVideoStreamTick(&pts) == S_OK && !g_seeking;
+        if (fresh) {
+            g_ready = true;
+            LONGLONG s = pts - last;
+            if (last >= 0 && s > 50000 && s < 5000000) step = step ? std::min(step, s) : s;   // skipped frames look like longer steps
+            last = pts;
+            waited = false;
+        }
         if (fresh || (g_redraw && g_ready)) {
             DWORD vw = 0, vh = 0;
             g_engine->GetNativeVideoSize(&vw, &vh);
@@ -415,20 +500,25 @@ static bool Attach() {
     dd->GetAdapter(&ad);
     ad->GetParent(IID_PPV_ARGS(&f));
     DXGI_SWAP_CHAIN_DESC1 sd{};
-    sd.Width = UINT(w);
-    sd.Height = UINT(h);
+    UINT cw, ch;
+    Canvas(g_vw, g_vh, UINT(w), UINT(h), g_fit, &cw, &ch);   // VideoInfo corrects it if this is another video
+    sd.Width = cw;
+    sd.Height = ch;
     sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.BufferCount = 2;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.Scaling = DXGI_SCALING_STRETCH;
     ComPtr<IDXGISwapChain1> sc;
     if (FAILED(f->CreateSwapChainForHwnd(g_dev.Get(), g_video, &sd, nullptr, nullptr, &sc))) { Detach(); return false; }
     f->MakeWindowAssociation(g_video, DXGI_MWA_NO_ALT_ENTER);
     EnterCriticalSection(&g_cs);
     g_swap = sc;
-    g_w = UINT(w);
-    g_h = UINT(h);
+    g_w = cw;
+    g_h = ch;
+    g_dw = UINT(w);
+    g_dh = UINT(h);
     LeaveCriticalSection(&g_cs);
 
     ShowWindow(g_host, SW_SHOWNA);
@@ -472,36 +562,119 @@ static void RepairDesktopOrder() {
     }
 }
 
-// pause while a maximized / fullscreen window covers the desktop
-static bool DesktopCovered() {
-    HWND fg = GetForegroundWindow();
-    if (!fg) return false;
+// does this window hide the whole desktop of the primary display (where the wallpaper is)?
+static bool Covers(HWND w, HMONITOR primary, const RECT& screen) {
+    if (!IsWindowVisible(w) || IsIconic(w)) return false;
+    RECT r;
+    bool zoomed = IsZoomed(w) && MonitorFromWindow(w, MONITOR_DEFAULTTONULL) == primary;
+    if (!zoomed && (!GetWindowRect(w, &r) || r.left > screen.left || r.top > screen.top || r.right < screen.right || r.bottom < screen.bottom)) return false;
     DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
-    if (pid == GetCurrentProcessId()) return false;   // our own windows (the host can end up foreground after the file dialog)
-    fg = GetAncestor(fg, GA_ROOT);                    // children of the desktop count as the desktop
-    wchar_t cls[64];
-    GetClassNameW(fg, cls, 64);
+    GetWindowThreadProcessId(w, &pid);
+    if (pid == GetCurrentProcessId()) return false;
+    wchar_t cls[64]{};
+    GetClassNameW(w, cls, 64);
     if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd")) return false;
-    BOOL cloaked = FALSE;
-    DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-    if (cloaked || !IsWindowVisible(fg) || IsIconic(fg)) return false;
-    if (IsZoomed(fg)) return true;
-    RECT wr;
+    LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+    if (ex & WS_EX_TRANSPARENT) return false;   // click-through overlays
+    if (ex & WS_EX_LAYERED) {                   // see-through ones: only a layered window that's fully opaque hides anything
+        BYTE alpha = 0;
+        DWORD flags = 0;
+        if (!GetLayeredWindowAttributes(w, nullptr, &alpha, &flags) || (flags & LWA_COLORKEY) || ((flags & LWA_ALPHA) && alpha < 255)) return false;
+    }
+    BOOL cloaked = FALSE;                       // on another virtual desktop, or a suspended store app
+    DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    return !cloaked;
+}
+
+// pause while a maximized / fullscreen window covers the desktop, focused or not (a small window in front of it doesn't
+// bring the desktop back into view)
+static bool DesktopCovered() {
+    struct Ctx { HMONITOR mon; RECT screen; bool covered; } c{MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY)};
     MONITORINFO mi{sizeof(mi)};
-    GetWindowRect(fg, &wr);
-    GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi);
-    return wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top && wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
+    if (!GetMonitorInfoW(c.mon, &mi)) return false;
+    c.screen = mi.rcMonitor;
+    EnumWindows([](HWND w, LPARAM p) -> BOOL {
+        Ctx& c = *(Ctx*)p;
+        c.covered = Covers(w, c.mon, c.screen);
+        return !c.covered;
+    }, (LPARAM)&c);
+    return c.covered;
+}
+
+// ---- Windows says when most things that matter here have changed. The maximize and restore buttons are the exception: they
+// only raise EVENT_OBJECT_LOCATIONCHANGE, which comes with every mouse move too (100+ wakeups a second), so Watch() also
+// looks now and then.
+static HWINEVENTHOOK g_hooks[4];
+
+static void Watch();
+static void WatchSoon() { SetTimer(g_main, T_WATCH, 100, nullptr); }   // one look for a burst of events
+
+static void CALLBACK OnWindowEvent(HWINEVENTHOOK, DWORD ev, HWND w, LONG obj, LONG, DWORD, DWORD) {
+    if (obj != OBJID_WINDOW && ev >= EVENT_OBJECT_CREATE) return;   // carets, menus, list items...
+    WatchSoon();
+}
+
+static void HookWindows() {
+    if (!g_hooks[0]) {
+        g_hooks[0] = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnWindowEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+        g_hooks[1] = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, OnWindowEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+        g_hooks[2] = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, OnWindowEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    }
+    static HWND desktop;
+    HWND pm = Progman();
+    if (pm != desktop && g_hooks[3]) { UnhookWinEvent(g_hooks[3]); g_hooks[3] = nullptr; }
+    if (!g_hooks[3] && pm) {   // Explorer making or reordering its own wallpaper windows
+        DWORD pid = 0, tid = GetWindowThreadProcessId(pm, &pid);
+        g_hooks[3] = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER, nullptr, OnWindowEvent, pid, tid, WINEVENT_OUTOFCONTEXT);
+        desktop = pm;
+    }
+}
+
+static void UnhookWindows() {
+    for (auto& h : g_hooks)
+        if (h) { UnhookWinEvent(h); h = nullptr; }
+}
+
+// paused for a while: the decoder and its frames are most of the memory. The window keeps showing the last frame.
+static void Unload() {
+    KillTimer(g_main, T_UNLOAD);
+    if (!g_engine || g_playing) return;
+    double at = g_engine->GetCurrentTime();
+    StopEngine();
+    g_unloaded = true;
+    g_resumeAt = at;
+    ComPtr<IDXGIDevice3> dd;
+    if (g_dev && SUCCEEDED(g_dev.As(&dd))) {
+        ComPtr<ID3D11DeviceContext> ctx;
+        g_dev->GetImmediateContext(&ctx);
+        ctx->ClearState();
+        ctx->Flush();
+        dd->Trim();
+    }
+    SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));
+    LOG(L"unloaded at %.2f s", at);
 }
 
 static void Watch() {
-    if (!g_enabled || !g_engine) return;
-    if (!Attached()) {
-        if (!Attach()) { SetTimer(g_main, T_WATCH, 250, nullptr); return; }
-        SetTimer(g_main, T_WATCH, 1000, nullptr);
-    }
+    if (!g_enabled || (!g_engine && !g_unloaded)) return;
+    HookWindows();
+    if (!Attached() && !Attach()) { SetTimer(g_main, T_WATCH, 250, nullptr); return; }
     RepairDesktopOrder();
-    SetPlaying(!g_locked && !g_displayOff && !DesktopCovered());
+    bool play = !g_locked && !g_displayOff && !g_saver && !DesktopCovered();
+    if (play && g_unloaded && !StartEngine(g_resumeAt)) {   // the file is out of reach right now: keep the last frame, try again later
+        g_unloaded = true;
+        SetCoalescableTimer(g_main, T_WATCH, 30000, nullptr, 15000);
+        return;
+    }
+    if (play) KillTimer(g_main, T_UNLOAD);
+    else if (g_engine && !g_unloadSet) SetTimer(g_main, T_UNLOAD, kUnloadMs, nullptr);
+    g_unloadSet = !play;
+    SetPlaying(play);
+    if (g_locked || g_displayOff || g_saver) { KillTimer(g_main, T_WATCH); return; }   // a message says when that ends
+    // the maximize / restore buttons (see g_hooks). Nobody presses those without touching the PC, so less often then.
+    LASTINPUTINFO li{sizeof(li)};
+    bool idle = GetLastInputInfo(&li) && GetTickCount() - li.dwTime > 5000;
+    SetCoalescableTimer(g_main, T_WATCH, idle ? 4000 : 1000, nullptr, idle ? 2000 : 500);
 }
 
 // ------------------------------------------------------------------ on / off
@@ -521,21 +694,27 @@ static void UpdateTip() {
     wchar_t f[64];
     if (g_filterOn) swprintf_s(f, L"%s %d%%", FilterName(g_fs.type), g_fs.intensity);
     else wcscpy_s(f, L"off");
+    if (g_deepOn) swprintf_s(f + wcslen(f), 64 - wcslen(f), L"\nDeeper blacks: %d%%", g_deepStrength);
     if (g_blurOn) swprintf_s(f + wcslen(f), 64 - wcslen(f), L"\nBlur: %d%%", g_blurStrength);
     if (g_job) swprintf_s(g_nid.szTip, L"Backdrop\nPreparing wallpaper %d%%\nColour filter: %s", g_job->pct, f);
-    else swprintf_s(g_nid.szTip, L"Backdrop\nWallpaper: %s\nColour filter: %s", g_enabled ? L"on" : L"off", f);
+    else swprintf_s(g_nid.szTip, L"Backdrop\nWallpaper: %s\nColour filter: %s", !g_enabled ? L"off" : g_saver ? L"paused (energy saver)" : L"on", f);
     g_nid.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
 static void TurnOn() {
     if (!StartEngine()) return;
+    g_unloadSet = false;
     Watch();
 }
 
 static void TurnOff() {
     KillTimer(g_main, T_WATCH);
+    KillTimer(g_main, T_UNLOAD);
+    UnhookWindows();
     StopEngine();
+    g_unloaded = g_unloadSet = false;
+    g_vw = g_vh = 0;
     Detach();
     ReleaseD3D();
 }
@@ -679,6 +858,7 @@ static void JobDone(Job* j) {
         wcscpy_s(g_play, j->dst);
         g_playFor = PackSize(j->sw, j->sh);
         g_playFit = DWORD(j->fit);
+        g_playVer = CONVERTER_VERSION;
         g_fit = j->fit;
         if (!j->silent) g_enabled = true;   // a background re-bake must never switch the wallpaper back on
         SaveSettings();
@@ -698,21 +878,78 @@ static void EnsureBaked() {
     if (!g_enabled || !g_src[0] || g_job || !Exists(g_src)) return;
     int sw, sh;
     DisplaySize(&sw, &sh);
-    if (Exists(g_play) && g_playFor == PackSize(sw, sh) && g_playFit == DWORD(g_fit.load())) return;
+    if (Exists(g_play) && g_playFor == PackSize(sw, sh) && g_playFit == DWORD(g_fit.load()) && g_playVer == CONVERTER_VERSION) return;
     StartJob(g_src, Fit(g_fit.load()), true, nullptr);
 }
 
-static void Choose() {
-    wchar_t buf[MAX_PATH];
-    wcscpy_s(buf, g_src);
+static bool PickFile(HWND owner, wchar_t* buf) {
     OPENFILENAMEW of{sizeof(of)};
-    of.hwndOwner = g_main;
+    of.hwndOwner = owner;
     of.lpstrFilter = L"Videos and animations\0*.mp4;*.mov;*.avi;*.gif;*.webp;*.m4v;*.mkv;*.wmv\0All files\0*.*\0";
     of.lpstrFile = buf;
     of.nMaxFile = MAX_PATH;
     of.lpstrTitle = L"Choose a video or GIF for the wallpaper";
     of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;   // never lock the user's folder
-    if (!GetOpenFileNameW(&of)) return;
+    return GetOpenFileNameW(&of) != FALSE;
+}
+
+// The file dialog brings half of Explorer (and every shell extension) into its process and never lets go of it, so it
+// runs in a copy of this app that ends with it: "/pick" sends the choice back as WM_COPYDATA.
+static const ULONG_PTR PICKED = 0x4B434950;   // 'PICK'
+static HANDLE g_pick;
+static DWORD g_pickId;
+
+static int PickMain() {
+    wchar_t buf[MAX_PATH];
+    LoadSettings();
+    wcscpy_s(buf, g_src);
+    ThemeInit();
+    HWND o = FindWindowW(L"BackdropMain", nullptr);
+    if (!o || !PickFile(nullptr, buf)) return 0;
+    COPYDATASTRUCT c{PICKED, DWORD((wcslen(buf) + 1) * sizeof(wchar_t)), buf};
+    AllowSetForegroundWindow(ASFW_ANY);
+    SendMessageTimeoutW(o, WM_COPYDATA, GetCurrentProcessId(), (LPARAM)&c, SMTO_ABORTIFHUNG, 5000, nullptr);
+    return 0;
+}
+
+static BOOL CALLBACK RaisePicker(HWND w, LPARAM) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid != g_pickId || !IsWindowVisible(w)) return TRUE;
+    SetForegroundWindow(w);
+    return FALSE;
+}
+
+static void ClosePicker(bool kill) {
+    if (!g_pick) return;
+    if (kill) TerminateProcess(g_pick, 0);
+    CloseHandle(g_pick);
+    g_pick = nullptr;
+}
+
+static void Picked(wchar_t* buf);
+
+static void Choose() {
+    if (g_pick && WaitForSingleObject(g_pick, 0) == WAIT_TIMEOUT) { EnumWindows(RaisePicker, 0); return; }
+    ClosePicker(false);
+    wchar_t exe[MAX_PATH], line[MAX_PATH + 16];
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    swprintf_s(line, L"\"%s\" /pick", exe);
+    if (CreateProcessW(exe, line, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        g_pick = pi.hProcess;
+        g_pickId = pi.dwProcessId;
+        AllowSetForegroundWindow(g_pickId);
+        return;
+    }
+    wchar_t buf[MAX_PATH];
+    wcscpy_s(buf, g_src);
+    if (PickFile(g_main, buf)) Picked(buf);
+}
+
+static void Picked(wchar_t* buf) {
     Probe p;
     wchar_t err[512];
     if (!ProbeMedia(buf, p, err, 512)) {
@@ -949,6 +1186,8 @@ static void ShowMenu() {
     swprintf_s(ft, L"Colour filter: %s %d%%%s%s", FilterName(g_fs.type), g_fs.intensity, g_hotkeyOk ? L"\t" : L"", g_hotkeyOk ? g_hotkeyName : L"");
     AppendMenuW(m, MF_STRING | (g_filterOn ? MF_CHECKED : 0), ID_FILTER, ft);
     AppendMenuW(m, MF_STRING, ID_FILTERS, L"Colour filters…");
+    swprintf_s(ft, L"Deeper blacks: %d%%", g_deepStrength);
+    AppendMenuW(m, MF_STRING | (g_deepOn ? MF_CHECKED : 0), ID_DEEP, ft);
     swprintf_s(ft, L"Blur: %d%%%s%s", g_blurStrength, g_blurKeyOk ? L"\t" : L"", g_blurKeyOk ? g_blurKeyName : L"");
     AppendMenuW(m, MF_STRING | (g_blurOn ? MF_CHECKED : 0), ID_BLUR, ft);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -970,6 +1209,7 @@ static void ShowMenu() {
     if (cmd == ID_TOGGLE) { g_enabled = !g_enabled; SaveSettings(); ApplyState(); }
     else if (cmd == ID_FILTER) FilterSetOn(!g_filterOn, 300);
     else if (cmd == ID_FILTERS) PanelShow(g_inst);
+    else if (cmd == ID_DEEP) DeepSetOn(!g_deepOn, 300);
     else if (cmd == ID_BLUR) { BlurSetOn(!g_blurOn); g_filterChanged(); }
     else if (cmd == ID_ICONS) ToggleDesktopIcons();
     else if (cmd == ID_CHOOSE) Choose();
@@ -1017,7 +1257,21 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(l) == WM_LBUTTONUP || LOWORD(l) == WM_RBUTTONUP) ShowMenu();
         return 0;
     case WM_SHOWMENU: ShowMenu(); return 0;
-    case WM_CHOOSE: Choose(); return 0;
+    case WM_CHOOSE:
+        if (!l) { Choose(); return 0; }
+        Picked((wchar_t*)l);
+        free((void*)l);
+        return 0;
+    case WM_COPYDATA: {   // from our own "/pick" only
+        auto* c = (const COPYDATASTRUCT*)l;
+        if (!g_pick || w != g_pickId || c->dwData != PICKED || !c->cbData || c->cbData % sizeof(wchar_t) || c->cbData > MAX_PATH * sizeof(wchar_t)) return FALSE;
+        auto* s = (wchar_t*)calloc(MAX_PATH, sizeof(wchar_t));
+        if (!s) return FALSE;
+        memcpy(s, c->lpData, c->cbData);
+        s[MAX_PATH - 1] = 0;
+        if (!PostMessageW(h, WM_CHOOSE, 0, (LPARAM)s)) free(s);   // answer first, so the picker can go
+        return TRUE;
+    }
     case WM_SETSTATE:
         if (w == 3) { DestroyWindow(h); return 0; }
         if (w == 4) { FilterSetOn(!g_filterOn, 300); return 0; }
@@ -1033,7 +1287,11 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (TryPin() || ++g_pinTries > 40) { KillTimer(h, T_PIN); g_pinned = 1; SaveSettings(); }
             return 0;
         }
+        if (w == T_UNLOAD) { Unload(); return 0; }
         Watch();
+        return 0;
+    case WM_VIDINFO:
+        if (w == g_gen) VideoInfo();
         return 0;
     case WM_CONVPROG:
         if (g_job && g_job->pct != int(w)) {
@@ -1055,6 +1313,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     L"Backdrop", MB_ICONINFORMATION);
         return 0;
     case WM_SETTINGCHANGE:
+        if (w == SPI_SETDESKWALLPAPER && (g_engine || g_unloaded)) WatchSoon();   // Explorer rebuilds its wallpaper window
         if (ThemeChanged(l)) {   // menus and the tray glyph follow light / dark
             ThemeRefresh();
             HICON old = g_nid.hIcon;
@@ -1069,7 +1328,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_DISPLAYCHANGE: case WM_DPICHANGED:
         FilterUpdate(0);   // re-assert the colour filter after mode changes
-        if (g_enabled && g_engine) { Detach(); Watch(); }
+        if (g_enabled && (g_engine || g_unloaded)) { Detach(); Watch(); }
         EnsureBaked();   // new resolution: bake again in the background
         return 0;
     case WM_WTSSESSION_CHANGE:
@@ -1085,16 +1344,22 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g_displayOff = *(const DWORD*)s->Data == 0;
                 if (!g_displayOff) ScheduleCheck(0);   // Modern Standby wakes without PBT_APMRESUMEAUTOMATIC
                 Watch();
+            } else if (s->PowerSetting == GUID_POWER_SAVING_STATUS) {   // Energy / battery saver
+                g_saver = *(const DWORD*)s->Data != 0;
+                Watch();
+                UpdateTip();
             }
         }
         return TRUE;
     case WM_MFERROR:
+        if (w != g_gen) return 0;
         g_enabled = false;   // off for this session only: a missing/offline file shouldn't disable it for good
         ApplyState();
         MessageBoxW(nullptr, L"Windows can't play this wallpaper file anymore. Choose it again or pick another one.", L"Backdrop", MB_ICONWARNING);
         return 0;
     case WM_DESTROY:
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        ClosePicker(true);
         BlurShutdown();
         FilterShutdown();
         TurnOff();
@@ -1119,6 +1384,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
         else ok = SetLogonTask(true);
         CoUninitialize();
         return ok ? 0 : 1;
+    }
+    if (wcsstr(cmd, L"/pick")) {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        ExitProcess(PickMain());   // don't wait for threads shell extensions left behind
     }
     int arg = -1;
     if (wcsstr(cmd, L"/off")) arg = 0;
@@ -1192,6 +1462,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     BlurInit(g_main, WM_BLURFAIL);   // strength only: the blur itself always starts off
     ThemeInit();
     RegisterPowerSettingNotification(g_main, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+    RegisterPowerSettingNotification(g_main, &GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
 
     LoadSettings();
     if (arg == 0 || arg == 1) { g_enabled = arg == 1; SaveSettings(); }

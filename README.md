@@ -9,22 +9,24 @@ A tiny Windows tray app that does two things well:
 
 Plus a one-click (or **Win + Alt + H**) show/hide for your desktop icons.
 
-One small native exe (~450 KB). No admin rights, no background services, no network access, no telemetry. Made by Abinaash ([MilkmanAbi](https://github.com/MilkmanAbi)).
+One small native exe (~500 KB). No admin rights, no background services, no network access, no telemetry. Made by Abinaash ([MilkmanAbi](https://github.com/MilkmanAbi)).
 
 <p align="center"><img src="docs/colour-filter.png" width="380" alt="Backdrop's colour filter window"></p>
 
-## 1.5.1
+## 2.0.0
 
-- **Blur no longer flickers.** Windows marks every captured frame as "protected content" while any window that's
-  hidden from screen capture is on screen, Backdrop's own blur layer included. Backdrop read that as DRM video, stepped
-  aside, came back, and repeated that at the refresh rate. The flag is now only trusted while the blur layer is hidden.
-- **Native ARM64 build** for Snapdragon and other Windows on ARM PCs, next to the x64 one.
-- **Leftovers from 1.3/1.4 are cleaned up on upgrade:** the old app and widgets files, and the settings only they used.
+- **The blur works in HDR.** It used to turn the screen into harsh contrast and glow; now colours stay as they are and only
+  the sharpness changes. It also leaves the taskbar, and whatever opens above it, sharp.
+- **Deeper blacks:** dark greys sink to black while white stays white, on its own or on top of any filter.
+- **Screen tints:** the soft tints from Windows 11's accessibility settings, plus one in any colour you like.
+- **Inverted works in HDR** instead of turning everything bright black.
+- **A lighter wallpaper:** it wakes up only for new frames, unloads after 20 seconds out of sight, pauses in energy saver, and
+  no longer stores videos larger than they are.
 
 ## Install
 
 1. Download the installer for your PC from [Releases](https://github.com/MilkmanAbi/Backdrop/releases/latest):
-   **`Backdrop-Setup-1.5.1-x64.exe`** for Intel and AMD, **`Backdrop-Setup-1.5.1-arm64.exe`** for Snapdragon and other
+   **`Backdrop-Setup-2.0.0-x64.exe`** for Intel and AMD, **`Backdrop-Setup-2.0.0-arm64.exe`** for Snapdragon and other
    ARM PCs. Not sure? Settings → System → About → *System type* says x64 or ARM.
 2. Run it. Windows will probably show a blue **"Windows protected your PC"** screen. Click **More info**, then **Run anyway**. That screen appears for any app that isn't code-signed, which costs money every year; it doesn't mean anything was found.
 3. Backdrop appears next to the clock, asks you to pick a video or GIF, and from then on starts by itself every time you sign in.
@@ -57,7 +59,7 @@ Turning Smart App Control off means Windows stops blocking *all* unknown apps, n
 
 Yes. And you don't have to take my word for it:
 
-- **All the code is right here**: about 2,600 lines of C++ you can read, and build yourself with `build.bat`.
+- **All the code is right here**: about 4,000 lines of C++ you can read, and build yourself with `build.bat`.
 - **It never touches the internet.** No accounts, no telemetry, no update pings.
 - **No admin rights, no drivers, no services.** It runs as you, like any normal app, and only changes your own settings.
 - **Clean uninstall.** Use the tray menu (**Uninstall Backdrop**) or Settings → Apps, and everything is removed: the app, its settings, its startup entry and its cache.
@@ -70,7 +72,8 @@ Click the tray icon:
 |---|---|
 | **Colour filter: Sepia 70%** | Turns the filter on or off. The shortcut **Win + Alt + C** works anywhere. If another app already uses it, Backdrop picks a free one and shows it in the menu. |
 | **Colour filters…** | Opens the filter window: pick a filter, drag the slider, and see it live on the whole screen. |
-| **Blur** | A slight blur over the whole screen, on top of any filter. The shortcut **Win + Alt + Z** works anywhere (a free fallback is shown if it's taken). Set the strength in the filter window. It always starts off, keeps the pointer sharp, and leaves screenshots and screen shares sharp. Needs Windows 10 2004 or newer. |
+| **Deeper blacks** | Sinks dark greys towards black while white stays white, for an OLED-like look. It works on its own or on top of any filter or tint, has its own strength in the filter window, and is remembered after a restart. Anything darker than the cut-off turns fully black, so very dark videos lose some shadow detail. |
+| **Blur** | A slight blur over everything except the taskbar, on top of any filter. Whatever opens above the taskbar (Start, quick settings, jump lists, menus) and always-on-top windows stay sharp too. Works in SDR and HDR. The shortcut **Win + Alt + Z** works anywhere (a free fallback is shown if it's taken). Set the strength in the filter window. It always starts off, keeps the pointer sharp, and leaves screenshots and screen shares sharp. Needs Windows 10 2004 or newer. |
 | **Show desktop icons** | Hides or shows all your desktop icons in one click, for a clean screen or some privacy. The shortcut **Win + Alt + H** works anywhere. It flips Windows' own setting (the same as right-click → View → Show desktop icons), so it's remembered after a restart. |
 | **Video wallpaper on** | Turns the wallpaper on or off. When off, it unloads completely and uses about 9 MB of RAM. |
 | **Choose video or GIF…** | MP4, MOV, AVI, MKV, WMV, GIF (including transparent ones) and WebP (including animated ones). |
@@ -81,6 +84,7 @@ Click the tray icon:
 
 Sepia, Amber, Blue light filter, Greyscale, Washed out, Dim, Night red, Inverted, and three colour-blind friendly filters: Red-green (green weak), Red-green (red weak) and Blue-yellow.
 
+- **Screen tints:** the same six soft tints as Windows 11's Settings → Accessibility → Screen tint (orange, pink, yellow, blue, green, grey), plus one in any colour you pick. They use the filter's strength, shortcut, sign-in default and schedule, so it's either a filter or a tint. Leave Windows' own screen tint off while you use Backdrop's.
 - **Intensity:** 0–100% for every filter, applied live with a smooth fade.
 - **Turn on when I sign in:** the filter goes on within a fraction of a second of Backdrop starting at sign-in. Otherwise it starts off each time you sign in.
 - **Schedule:** on and off at set times every day (it can run overnight, e.g. 9 pm to 7 am). Switching it by hand still works, and the next scheduled time takes over again. It keeps time correctly across sleep, clock changes and daylight saving.
@@ -90,12 +94,12 @@ Filters use Windows' own full-screen colour transform, the same one Windows' bui
 
 ### Video wallpaper
 
-- When you pick a file, Backdrop converts it once on the GPU into a video at your display's exact resolution. Playback then never has to resize anything, which keeps it light.
+- When you pick a file, Backdrop converts it once on the GPU into a video cropped for your display, never larger than the original, which keeps playback light.
   - Phone videos are turned the right way up.
   - Short GIFs are looped smoothly.
   - Converted files are cached, so switching fit modes back and forth is instant.
 - Warns you when a file's resolution is too low for your screen, and tells you the ideal size.
-- Pauses when a maximised or full-screen window covers the desktop, when the PC is locked, and when the display is off.
+- Pauses when a maximised or full-screen window covers the desktop, when the PC is locked, when the display is off, and in energy saver. After 20 seconds paused it also unloads the video.
 - Plays muted with hardware decoding.
 
 ## Build from source
@@ -104,7 +108,7 @@ Needs Visual Studio 2026 with the C++ workload and its x64 and ARM64 build tools
 
 ```bat
 get_libwebp.bat       :: once: fetches and builds libwebp (animated WebP support) for x64 and ARM64
-build.bat             :: out\x64\ and out\arm64\backdrop.exe, then dist\Backdrop-Setup-1.5.1-x64.exe and -arm64.exe
+build.bat             :: out\x64\ and out\arm64\backdrop.exe, then dist\Backdrop-Setup-2.0.0-x64.exe and -arm64.exe
 build.bat exe         :: both backdrop.exe only
 build.bat exe arm64   :: one architecture only
 ```

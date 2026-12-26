@@ -3,13 +3,17 @@
 // excluded from capture (WDA_EXCLUDEFROMCAPTURE), so the copy never contains itself; screenshots and screen shares
 // show the sharp screen. The colour filter (Magnification) is already baked into the copy and DWM applies it once
 // more on top of this window, so the last pass maps each colour back to its closest preimage under that matrix.
+// An HDR desktop is copied and shown as what it is, linear half floats: the plain 8-bit copy Windows offers there holds
+// linear light cut off at 80 nits, and showing that as ordinary colours crushes the darks and blows out the brights.
+// The taskbar stays sharp: the picture ends where it begins, and the window sits right below it in the z-order, so
+// whatever opens above the taskbar (jump lists, tray overflow, menus, other topmost windows) stays sharp as well.
 // Everything lives on one thread that exists only once the blur has been used, and holds nothing while it's off.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "blur.h"
 #include "filter.h"
-#include <d3d11.h>
-#include <dxgi1_2.h>
+#include <d3d11_4.h>
+#include <dxgi1_6.h>
 #include <dcomp.h>
 #include <shellscalingapi.h>
 #include <wrl/client.h>
@@ -48,15 +52,17 @@ static const wchar_t* KEY = L"Software\\Backdrop";
 static HWND g_notify;
 static UINT g_failMsg;
 static HANDLE g_thread, g_wakeEvt;
-static std::atomic<bool> g_want{false}, g_rebuild{false};
+static std::atomic<bool> g_want{false}, g_rebuild{false}, g_place{false};
 static std::atomic<int> g_pct{50};
 
 struct Pass {
     float mapU[4], mapV[4];
     float stepUV[2];
-    int taps, pad;
+    int taps;
+    float white;
     float tap[12][4];
     float fix[3][4];
+    float lim[4];
 };
 
 // Our own presents count as screen updates for desktop duplication (with our window's area as dirty), even though
@@ -70,6 +76,11 @@ struct Out {
     RECT rc{};
     DXGI_MODE_ROTATION rot = DXGI_MODE_ROTATION_IDENTITY;
     UINT dpi = 96;
+    HMONITOR mon = nullptr;
+    float white = 0;                 // HDR: SDR white in the copy's units (80 nits); 0 = SDR desktop
+    RECT view{};                     // the part that's blurred (screen px): everything but the taskbar
+    HWND bar = nullptr;              // the taskbar our window sits below, if there's one in front
+    DWORD placedAt = 0;
     HWND hwnd = nullptr;
     ComPtr<IDXGISwapChain1> swap;
     ComPtr<ID3D11RenderTargetView> rtv;
@@ -99,6 +110,11 @@ struct BlurGpu {
     ComPtr<ID3D11Buffer> cb;
     ComPtr<ID3D11RasterizerState> rs;
     ComPtr<ID3D11Query> q[kTilesX * kTilesY];
+    ComPtr<ID3D11DeviceContext4> ctx4;   // with fence: sleep until the GPU is done instead of asking over and over
+    ComPtr<ID3D11Fence> fence;
+    HANDLE done = nullptr;
+    UINT64 count = 0;
+    ~BlurGpu() { if (done) CloseHandle(done); }
     std::vector<std::unique_ptr<Out>> outs;
 };
 
@@ -194,15 +210,85 @@ static LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 static void Show(Out& o, bool show) {
     if (o.shown == show) return;
     o.shown = show;
-    if (show) SetWindowPos(o.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    if (show) SetWindowPos(o.hwnd, o.bar ? o.bar : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
     else ShowWindow(o.hwnd, SW_HIDE);
 }
 
-// something new came to the front (a topmost app, the taskbar): stay above it
-static void CALLBACK OnForeground(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
-    for (auto& g : g_gpus)
-        for (auto& o : g->outs)
-            if (o->shown) SetWindowPos(o->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+// something came to the front; the taskbar may have gone behind a full-screen app or come back
+static void CALLBACK OnForeground(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) { g_place = true; }
+
+// the taskbar on this display, unless it's hidden or behind a full-screen app (it isn't topmost then)
+static HWND Taskbar(HMONITOR mon, RECT* rc) {
+    auto ok = [&](HWND w) {
+        return IsWindowVisible(w) && (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) && GetWindowRect(w, rc) &&
+               MonitorFromWindow(w, MONITOR_DEFAULTTONULL) == mon;
+    };
+    HWND w = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (w && ok(w)) return w;
+    for (w = nullptr; (w = FindWindowExW(nullptr, w, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr;)
+        if (ok(w)) return w;
+    return nullptr;
+}
+
+// keep to the space the taskbar leaves (it can move, hide itself, or give way to a full-screen app) and right below it.
+// True if that space changed: all of it has to be drawn then
+static bool Place(BlurGpu& g, Out& o, DWORD now, bool force) {
+    if (!force && now - o.placedAt < 100) return false;
+    o.placedAt = now;
+    int w = o.rc.right - o.rc.left, h = o.rc.bottom - o.rc.top;
+    RECT v{0, 0, w, h}, b;
+    HWND bar = Taskbar(o.mon, &b);
+    if (bar) {
+        OffsetRect(&b, -o.rc.left, -o.rc.top);
+        if (b.right - b.left >= b.bottom - b.top) {   // along the bottom or the top
+            if (b.top > h / 2) v.bottom = std::min<LONG>(h, b.top);
+            else v.top = std::max<LONG>(0, b.bottom);
+        } else if (b.left > w / 2) v.right = std::min<LONG>(w, b.left);
+        else v.left = std::max<LONG>(0, b.right);
+    }
+    if (o.shown && (bar ? GetWindow(o.hwnd, GW_HWNDPREV) != bar : force || o.bar))
+        SetWindowPos(o.hwnd, bar ? bar : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    o.bar = bar;
+    if (EqualRect(&v, &o.view)) return false;
+    o.view = v;
+    o.visual->SetClip(D2D1_RECT_F{float(v.left), float(v.top), float(v.right), float(v.bottom)});
+    g.dcomp->Commit();
+    return true;
+}
+
+// SDR white on an HDR display, in units of 80 nits; 0 if the display isn't in HDR mode right now
+static float HdrWhite(HMONITOR mon) {
+    ComPtr<IDXGIFactory1> f;   // a new one every time: an old factory keeps answering with the mode it was made in
+    ComPtr<IDXGIAdapter1> ad;
+    bool hdr = false;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return 0;
+    for (UINT a = 0; f->EnumAdapters1(a, &ad) != DXGI_ERROR_NOT_FOUND; a++, ad.Reset()) {
+        ComPtr<IDXGIOutput> out;
+        for (UINT i = 0; ad->EnumOutputs(i, &out) != DXGI_ERROR_NOT_FOUND; i++, out.Reset()) {
+            ComPtr<IDXGIOutput6> o6;
+            DXGI_OUTPUT_DESC1 d;
+            if (SUCCEEDED(out.As(&o6)) && SUCCEEDED(o6->GetDesc1(&d)) && d.Monitor == mon) hdr = d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        }
+    }
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!hdr || !GetMonitorInfoW(mon, &mi)) return 0;
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> ps(np);
+        std::vector<DISPLAYCONFIG_MODE_INFO> ms(nm);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, ps.data(), &nm, ms.data(), nullptr) == ERROR_SUCCESS)
+            for (UINT32 i = 0; i < np; i++) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME s{};
+                s.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(s), ps[i].sourceInfo.adapterId, ps[i].sourceInfo.id};
+                DISPLAYCONFIG_SDR_WHITE_LEVEL l{};
+                l.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof(l), ps[i].targetInfo.adapterId, ps[i].targetInfo.id};
+                if (DisplayConfigGetDeviceInfo(&s.header) == ERROR_SUCCESS && !wcscmp(s.viewGdiDeviceName, mi.szDevice) &&
+                    DisplayConfigGetDeviceInfo(&l.header) == ERROR_SUCCESS && l.SDRWhiteLevel)
+                    return l.SDRWhiteLevel / 1000.0f;
+            }
+    }
+    return 2.5f;   // only shapes the blur's curve: it cancels out in the colours
 }
 
 static void Teardown() {
@@ -239,6 +325,9 @@ static int Build() {
                 D3D11_QUERY_DESC qd{D3D11_QUERY_OCCLUSION};
                 for (auto& q : g->q)
                     if (FAILED(g->dev->CreateQuery(&qd, &q))) return 1;
+                ComPtr<ID3D11Device5> d5;   // Windows 10 1703+; without it Changed() polls
+                if (SUCCEEDED(g->dev.As(&d5)) && SUCCEEDED(g->ctx.As(&g->ctx4)) && SUCCEEDED(d5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&g->fence))))
+                    g->done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 D3D11_SAMPLER_DESC sd{D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP};
                 sd.MaxLOD = D3D11_FLOAT32_MAX;
                 g->dev->CreateSamplerState(&sd, &g->smp);
@@ -255,6 +344,8 @@ static int Build() {
             if (!o->out) continue;
             o->rc = od.DesktopCoordinates;
             o->rot = od.Rotation;
+            o->mon = od.Monitor;
+            o->white = HdrWhite(od.Monitor);
             UINT dx = 96, dy = 96;
             if (SUCCEEDED(GetDpiForMonitor(od.Monitor, MDT_EFFECTIVE_DPI, &dx, &dy))) o->dpi = dx;
             int w = o->rc.right - o->rc.left, h = o->rc.bottom - o->rc.top;
@@ -269,7 +360,7 @@ static int Build() {
             DXGI_SWAP_CHAIN_DESC1 sc{};
             sc.Width = UINT(w);
             sc.Height = UINT(h);
-            sc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sc.Format = r.white > 0 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;   // half floats are scRGB, like the copy
             sc.SampleDesc.Count = 1;
             sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             sc.BufferCount = 2;
@@ -282,7 +373,7 @@ static int Build() {
                 return 1;
             r.visual->SetContent(r.swap.Get());
             r.target->SetRoot(r.visual.Get());
-            D3D11_TEXTURE2D_DESC td{UINT(w), UINT(h), 1, 1, DXGI_FORMAT_R10G10B10A2_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+            D3D11_TEXTURE2D_DESC td{UINT(w), UINT(h), 1, 1, r.white > 0 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R10G10B10A2_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
                                     D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE};
             ComPtr<ID3D11Texture2D> tmp;
             if (FAILED(g->dev->CreateTexture2D(&td, nullptr, &tmp)) || FAILED(g->dev->CreateRenderTargetView(tmp.Get(), nullptr, &r.tmpRtv)) ||
@@ -310,6 +401,14 @@ static void Lost(Out& o, DWORD now, DWORD retryMs) {
 // those tiles are copied into frame
 static RECT Changed(BlurGpu& g, Out& o, const RECT& r, UINT w, UINT h, ID3D11Resource* src, ID3D11ShaderResourceView* srcSrv) {
     D3D11_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
+    D3D11_MAPPED_SUBRESOURCE ms;
+    if (SUCCEEDED(g.ctx->Map(g.cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+        Pass p{};
+        p.white = o.white;
+        memcpy(ms.pData, &p, sizeof(p));
+        g.ctx->Unmap(g.cb.Get(), 0);
+    }
+    g.ctx->PSSetConstantBuffers(0, 1, g.cb.GetAddressOf());
     g.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g.ctx->IASetInputLayout(nullptr);
     g.ctx->VSSetShader(g.vs.Get(), nullptr, 0);
@@ -335,7 +434,9 @@ static RECT Changed(BlurGpu& g, Out& o, const RECT& r, UINT w, UINT h, ID3D11Res
     ID3D11ShaderResourceView* none[2] = {};
     g.ctx->PSSetShaderResources(0, 2, none);
     g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    bool wait = g.done && SUCCEEDED(g.ctx4->Signal(g.fence.Get(), ++g.count));
     g.ctx->Flush();
+    if (wait && SUCCEEDED(g.fence->SetEventOnCompletion(g.count, g.done))) WaitForSingleObject(g.done, 100);
     RECT out{};
     for (int k = 0; k < kTilesX * kTilesY; k++) {
         if (!used[k]) continue;
@@ -360,7 +461,15 @@ static void Acquire(BlurGpu& g, Out& o, UINT timeout, DWORD now) {
     if (kTest && o.have) return;
     if (!o.dup) {
         if (int(now - o.retryAt) < 0) return;
-        HRESULT hr = o.out->DuplicateOutput(g.dev.Get(), &o.dup);
+        // switching HDR on or off ends the duplication, so this is where it shows
+        if ((HdrWhite(o.mon) > 0) != (o.white > 0)) { g_rebuild = true; o.retryAt = now + 100; return; }
+        HRESULT hr;
+        if (o.white > 0) {
+            const DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            ComPtr<IDXGIOutput5> o5;
+            hr = o.out.As(&o5);
+            if (SUCCEEDED(hr)) hr = o5->DuplicateOutput1(g.dev.Get(), 0, 1, &fmt, &o.dup);
+        } else hr = o.out->DuplicateOutput(g.dev.Get(), &o.dup);
         o.unsupported = hr == DXGI_ERROR_UNSUPPORTED || hr == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE ? o.unsupported + 1 : 0;
         if (FAILED(hr)) { Lost(o, now, 500); return; }   // secure desktop, mode change in progress, ...
         o.lastFrame = now;
@@ -460,7 +569,7 @@ static void Acquire(BlurGpu& g, Out& o, UINT timeout, DWORD now) {
 }
 
 #ifdef VW_BLURDUMP
-// test build: the back buffer as raw BGRA (int32 width, int32 height, rows) in %TEMP%
+// test build: the back buffer as raw BGRA, or RGBA half floats in HDR (int32 width, int32 height, rows) in %TEMP%
 static void Dump(BlurGpu& g, Out& o, const wchar_t* name) {
     ComPtr<ID3D11Texture2D> bb, st;
     o.swap->GetBuffer(0, IID_PPV_ARGS(&bb));
@@ -481,7 +590,7 @@ static void Dump(BlurGpu& g, Out& o, const wchar_t* name) {
     DWORD n;
     int wh[2] = {int(d.Width), int(d.Height)};
     WriteFile(f, wh, sizeof(wh), &n, nullptr);
-    for (UINT y = 0; y < d.Height; y++) WriteFile(f, (BYTE*)ms.pData + y * ms.RowPitch, d.Width * 4, &n, nullptr);
+    for (UINT y = 0; y < d.Height; y++) WriteFile(f, (BYTE*)ms.pData + y * ms.RowPitch, d.Width * (o.white > 0 ? 8 : 4), &n, nullptr);
     CloseHandle(f);
     g.ctx->Unmap(st.Get(), 0);
 }
@@ -493,14 +602,16 @@ static void Render(BlurGpu& g, Out& o, float sigmaDip, const float fix[3][4], bo
     int grow = 2 * Kernel(sigmaDip * o.dpi / 96.0f, &p) + 2;
     // what to blur again: the changed area plus what it bleeds into (all of it after a strength or filter change).
     // The back buffer we get holds the picture from two presents ago, so last present's area is redrawn as well.
-    RECT full{0, 0, w, h}, b = o.box, b2;
+    RECT full = o.view, b, b2;
+    IntersectRect(&b, &o.box, &full);   // the taskbar's own clock and icons don't matter
     if (all) b = full;
-    InflateRect(&b, grow, grow);
+    if (!IsRectEmpty(&b)) InflateRect(&b, grow, grow);
     IntersectRect(&b, &b, &full);
     o.box = {};
     if (IsRectEmpty(&b)) { o.dirty = false; return; }
     b2 = b;
     Add(b2, o.prevBox);
+    p.white = o.white;
     memcpy(p.fix, fix, sizeof(p.fix));
     // screen uv -> uv in the copy, which comes in the output's unrotated orientation
     static const float maps[4][6] = {{1, 0, 0, 0, 1, 0}, {0, 1, 0, -1, 0, 1}, {-1, 0, 1, 0, -1, 1}, {0, -1, 1, 1, 0, 0}};
@@ -521,6 +632,10 @@ static void Render(BlurGpu& g, Out& o, float sigmaDip, const float fix[3][4], bo
         memcpy(p.mapV, m + 3, 3 * sizeof(float));
         p.stepUV[0] = pass ? 0 : m[0] / w;   // one screen pixel along x (pass 0) or y (pass 1), in source uv
         p.stepUV[1] = pass ? 1.0f / h : m[3] / w;
+        // the blurred area's outermost pixel centres, in source uv
+        float x0 = (full.left + 0.5f) / w, x1 = (full.right - 0.5f) / w, y0 = (full.top + 0.5f) / h, y1 = (full.bottom - 0.5f) / h;
+        float ua = m[0] * x0 + m[1] * y0 + m[2], ub = m[0] * x1 + m[1] * y1 + m[2], va = m[3] * x0 + m[4] * y0 + m[5], vb = m[3] * x1 + m[4] * y1 + m[5];
+        p.lim[0] = std::min(ua, ub); p.lim[1] = std::min(va, vb); p.lim[2] = std::max(ua, ub); p.lim[3] = std::max(va, vb);
         D3D11_MAPPED_SUBRESOURCE ms;
         if (FAILED(g.ctx->Map(g.cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return false;
         memcpy(ms.pData, &p, sizeof(p));
@@ -550,7 +665,7 @@ static void Render(BlurGpu& g, Out& o, float sigmaDip, const float fix[3][4], bo
     }
 #endif
     DXGI_PRESENT_PARAMETERS pp{1, &b, nullptr, nullptr};
-    HRESULT hr = o.swap->Present1(1, 0, &pp);
+    HRESULT hr = all ? o.swap->Present(1, 0) : o.swap->Present1(1, 0, &pp);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) { g_rebuild = true; return; }
     o.prevBox = b;
     o.dirty = false;
@@ -589,6 +704,7 @@ static DWORD WINAPI BlurThread(void*) {
     float f = 0;   // fade: 0 = sharp (or hidden), 1 = full strength
     DWORD last = GetTickCount(), fails = 0;
     float lastSigma = -1, lastFix[3][4]{};
+    DWORD active = last;   // when something last changed on screen
     for (;;) {
         DWORD now = GetTickCount();
         float dt = float(now - last) / kFadeMs;
@@ -635,15 +751,21 @@ static DWORD WINAPI BlurThread(void*) {
         bool fading = (want && f < 1) || (!want && f > 0);
         size_t n = 0;
         for (auto& g : g_gpus) n += g->outs.size();
-        UINT timeout = fading ? 0 : UINT(std::max<size_t>(1, 16 / std::max<size_t>(1, n)));
-        bool any = false, hopeless = true;
+        // a still screen: wait longer for the next change (it arrives at once either way). This only bounds how soon a
+        // switch-off or a new filter colour is noticed when nothing on screen moves.
+        if (changed || fading) active = now;
+        UINT wait = now - active > 500 ? 100 : 16;
+        UINT timeout = fading ? 0 : UINT(std::max<size_t>(1, wait / std::max<size_t>(1, n)));
+        bool any = false, hopeless = true, place = g_place.exchange(false);
         for (auto& g : g_gpus)
             for (auto& o : g->outs) {
                 Acquire(*g, *o, timeout, now);
                 any |= o->dup != nullptr;
                 hopeless &= o->unsupported >= 10;
                 if (o->masked) { Show(*o, false); continue; }
-                if (o->have && (o->dirty || changed)) Render(*g, *o, sigma, fix, changed || !o->shown);
+                if (o->dirty) active = now;
+                bool all = Place(*g, *o, now, place) || changed || !o->shown;
+                if (o->have && (o->dirty || all)) Render(*g, *o, sigma, fix, all);
             }
         if (hopeless) {   // no display here can be copied (driver / HDR / other capture tools): off, and say so
             g_want = false;

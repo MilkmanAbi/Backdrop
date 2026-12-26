@@ -1,4 +1,4 @@
-// Backdrop blur: a slight Gaussian blur over the whole screen, independent of (and stacking with) the colour filter.
+// Backdrop blur: a slight Gaussian blur over everything but the taskbar, independent of (and stacking with) the colour filter.
 // Always starts off; only the strength is remembered. Strength is capped so the screen always stays readable enough
 // to turn it off again.
 #pragma once

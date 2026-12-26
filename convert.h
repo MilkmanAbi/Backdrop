@@ -1,5 +1,6 @@
 // VidWall converter: one-time GPU transcode of any supported media (MP4/MOV/AVI/MKV/WMV video, GIF, WebP)
-// into an H.264 MP4 baked at the display's resolution for the chosen fit, so playback never scales.
+// into an H.264 MP4 cropped for the chosen fit, at the source's own resolution (at most the display's): decoding pixels
+// the source never had costs memory and battery for nothing, and the GPU scales the result up for free.
 #pragma once
 #include <windows.h>
 

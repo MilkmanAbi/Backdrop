@@ -1,4 +1,4 @@
-// Backdrop "Colour filter" window (plus the blur row), drawn with Direct2D / DirectWrite in the Windows 11 style
+// Backdrop "Colour filter" window (plus the screen tints, deeper blacks and the blur), drawn with Direct2D / DirectWrite in the Windows 11 style
 // (Mica where available, follows light/dark and the accent colour). Everything applies live.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -9,6 +9,7 @@
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
+#include <commdlg.h>
 #include <shellscalingapi.h>
 #include <windowsx.h>
 #include <wrl/client.h>
@@ -21,6 +22,7 @@
 #pragma comment(lib, "dwrite")
 #pragma comment(lib, "dwmapi")
 #pragma comment(lib, "shcore")
+#pragma comment(lib, "comdlg32")
 
 using Microsoft::WRL::ComPtr;
 
@@ -35,13 +37,14 @@ static ComPtr<ID2D1Factory> g_d2d;
 static ComPtr<IDWriteFactory> g_dw;
 static ComPtr<ID2D1HwndRenderTarget> g_rt;
 static ComPtr<ID2D1SolidColorBrush> g_br;
-static ComPtr<ID2D1BitmapBrush> g_swatch[FILTER_COUNT];
+static ComPtr<ID2D1BitmapBrush> g_swatch[FILTER_CARDS + 1];   // the last one: deeper blacks
 static ComPtr<IDWriteTextFormat> g_fTitle, g_fBody, g_fBodyR, g_fSmall, g_fCard, g_fTime, g_fArrow;
 
 // ------------------------------------------------------------------ layout (DIPs)
-static const float W = 440, H = 814, PAD = 24;
-enum { E_NONE = -1, E_MAIN = 100, E_SLIDER, E_LOGIN, E_SCHED, E_FROM_DEC, E_FROM_INC, E_TO_DEC, E_TO_INC, E_FROM, E_TO, E_BLUR, E_BLUR_SLIDER };
+static const float W = 440, H = 942, PAD = 24;
+enum { E_NONE = -1, E_MAIN = 100, E_SLIDER, E_LOGIN, E_SCHED, E_FROM_DEC, E_FROM_INC, E_TO_DEC, E_TO_INC, E_FROM, E_TO, E_BLUR, E_BLUR_SLIDER, E_DEEP, E_DEEP_SLIDER };
 enum { TM_REPEAT = 1, TM_APPLY };
+enum : UINT { WM_PICKTINT = WM_APP + 1 };
 static int g_hover = E_NONE, g_press = E_NONE;
 
 static D2D1_RECT_F R(float l, float t, float w, float h) { return D2D1::RectF(l, t, l + w, t + h); }
@@ -51,21 +54,25 @@ static D2D1_RECT_F CardRect(int i) {
     float cw = (W - 2 * PAD - 12) / 2;
     return R(PAD + (i % 2) * (cw + 12), 88.f + (i / 2) * 66.f, cw, 56);
 }
-static const D2D1_RECT_F kMain = R(W - PAD - 44, 24, 44, 22), kSlider = R(PAD, 516, W - 2 * PAD, 32);
-static const D2D1_RECT_F kLoginRow = R(PAD, 574, W - 2 * PAD, 32), kSchedRow = R(PAD, 612, W - 2 * PAD, 32);
-static const D2D1_RECT_F kFrom = R(PAD + 42, 654, 146, 36), kTo = R(PAD + 232, 654, 146, 36);
-static const float kTrack0 = PAD + 10, kTrack1 = W - PAD - 10, kTrackY = 532;
-// blur: one row under the schedule, "Blur  [slider]  50%  (toggle)"
-static const D2D1_RECT_F kBlur = R(W - PAD - 44, 755, 44, 22), kBlurSlider = R(PAD + 52, 750, 236, 32);
-static const float kBTrack0 = PAD + 64, kBTrack1 = W - PAD - 120, kBTrackY = 766;
+static D2D1_RECT_F TintRect(int i) { return R(PAD + (i - TINT_FIRST) * 58.f, 514, 44, 44); }   // one row under the cards
+static const D2D1_RECT_F kMain = R(W - PAD - 44, 24, 44, 22), kSlider = R(PAD, 600, W - 2 * PAD, 32);
+static const D2D1_RECT_F kLoginRow = R(PAD, 658, W - 2 * PAD, 32), kSchedRow = R(PAD, 696, W - 2 * PAD, 32);
+static const D2D1_RECT_F kFrom = R(PAD + 42, 738, 146, 36), kTo = R(PAD + 232, 738, 146, 36);
+static const float kTrack0 = PAD + 10, kTrack1 = W - PAD - 10, kTrackY = 616;
+// deeper blacks and blur: a row each under the schedule, "Blur  [slider]  50%  (toggle)"
+static const D2D1_RECT_F kDeep = R(W - PAD - 44, 839, 44, 22), kDeepSlider = R(PAD + 98, 834, 190, 32);
+static const D2D1_RECT_F kBlur = R(W - PAD - 44, 883, 44, 22), kBlurSlider = R(PAD + 98, 878, 190, 32);
+static const float kBTrack0 = PAD + 110, kBTrack1 = W - PAD - 120, kDTrackY = 850, kBTrackY = 894;
 
 static int Hit(float x, float y) {
     if (In(R(kMain.left - 6, kMain.top - 6, 56, 34), x, y)) return E_MAIN;
     for (int i = 0; i < FILTER_COUNT; i++)
-        if (In(CardRect(i), x, y)) return i;
+        if (In(i < FILTER_CARDS ? CardRect(i) : TintRect(i), x, y)) return i;
     if (In(kSlider, x, y)) return E_SLIDER;
     if (In(kLoginRow, x, y)) return E_LOGIN;
     if (In(kSchedRow, x, y)) return E_SCHED;
+    if (In(CardRect(FILTER_CARDS), x, y) || In(R(kDeep.left - 6, kDeep.top - 6, 56, 34), x, y)) return E_DEEP;
+    if (In(kDeepSlider, x, y)) return E_DEEP_SLIDER;
     if (In(R(kBlur.left - 6, kBlur.top - 6, 56, 34), x, y)) return E_BLUR;
     if (In(kBlurSlider, x, y)) return E_BLUR_SLIDER;
     if (g_fs.schedule) {
@@ -138,9 +145,10 @@ static void Discard() {
 static void MakeSwatches() {
     UINT n = UINT(36.0f * g_dpi / 96 + 0.5f);
     std::vector<UINT32> px(size_t(n) * n);
-    for (int t = 0; t < FILTER_COUNT; t++) {
+    for (int t = 0; t <= FILTER_CARDS; t++) {
         float m[3][3], o[3];
-        FilterMatrix(t, 1, m, o);
+        if (t < FILTER_CARDS) FilterMatrix(t, 1, m, o);
+        else DeepMatrix(1, m, o);
         for (UINT y = 0; y < n; y++)
             for (UINT x = 0; x < n; x++) {
                 float h = 6.0f * x / (n - 1), v = 1.0f - 0.6f * y / (n - 1), s = 0.85f;
@@ -148,9 +156,11 @@ static void MakeSwatches() {
                 int seg = int(h) % 6;
                 float rgb[6][3] = {{c, xx, 0}, {xx, c, 0}, {0, c, xx}, {0, xx, c}, {xx, 0, c}, {c, 0, xx}};
                 for (int k = 0; k < 3; k++) in[k] = rgb[seg][k] + mm;
+                if (t == FILTER_CARDS) in[0] = in[1] = in[2] = 0.65f * x / (n - 1);   // dark greys: before above, after below
                 BYTE out[3];
                 for (int i = 0; i < 3; i++) {
                     float val = m[i][0] * in[0] + m[i][1] * in[1] + m[i][2] * in[2] + o[i];
+                    if (t == FILTER_CARDS && y < n / 2) val = in[i];
                     out[i] = BYTE(std::clamp(val, 0.0f, 1.0f) * 255 + 0.5f);
                 }
                 px[size_t(y) * n + x] = 0xFF000000u | UINT32(out[0]) << 16 | UINT32(out[1]) << 8 | out[2];
@@ -166,7 +176,7 @@ static bool Target() {
     RECT rc;
     GetClientRect(g_panel, &rc);
     D2D1_RENDER_TARGET_PROPERTIES p = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1_RENDER_TARGET_TYPE_SOFTWARE,   // one small window that repaints on hover: not worth loading the GPU driver (~35 MB)
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, g_mica ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE), float(g_dpi), float(g_dpi));
     if (FAILED(g_d2d->CreateHwndRenderTarget(p, D2D1::HwndRenderTargetProperties(g_panel, D2D1::SizeU(rc.right, rc.bottom)), &g_rt))) return false;
     if (g_mica) g_rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);   // ClearType needs an opaque background
@@ -244,23 +254,41 @@ static void Paint() {
     else wcscpy_s(s, L"Off · pick a filter to turn it on");
     Text(s, g_fBody, R(PAD, 50, W - 2 * PAD, 22), p.text2);
 
-    for (int i = 0; i < FILTER_COUNT; i++) {
+    for (int i = 0; i <= FILTER_CARDS; i++) {   // the last card switches deeper blacks, whatever filter is picked
         D2D1_RECT_F r = CardRect(i);
-        bool sel = g_fs.type == i;
-        Fill(r, 8, sel ? Fade(p.accent, g_filterOn ? 0.16f : 0.08f) : g_hover == i ? p.cardHover : p.card);
-        if (sel) Stroke(r, 8, Fade(p.accent, g_filterOn ? 1.0f : 0.55f), 2);
+        bool deep = i == FILTER_CARDS, sel = deep ? g_deepOn : g_fs.type == i, on = deep || g_filterOn;
+        Fill(r, 8, sel ? Fade(p.accent, on ? 0.16f : 0.08f) : g_hover == (deep ? int(E_DEEP) : i) ? p.cardHover : p.card);
+        if (sel) Stroke(r, 8, Fade(p.accent, on ? 1.0f : 0.55f), 2);
         else Stroke(r, 8, p.cardBorder);
         D2D1_RECT_F sw = R(r.left + 10, r.top + 10, 36, 36);
         if (g_swatch[i]) {
             g_swatch[i]->SetTransform(D2D1::Matrix3x2F::Translation(sw.left, sw.top));
             g_rt->FillRoundedRectangle(D2D1::RoundedRect(sw, 5, 5), g_swatch[i].Get());
         }
-        Text(FilterName(i), g_fCard, R(r.left + 56, r.top + 2, r.right - r.left - 62, 52), p.text);
+        Text(deep ? L"Deeper blacks" : FilterName(i), g_fCard, R(r.left + 56, r.top + 2, r.right - r.left - 62, 52), p.text);
     }
 
-    Text(L"Intensity", g_fBody, R(PAD, 492, 200, 22), p.text);
+    Text(L"Screen tint", g_fBody, R(PAD, 486, 200, 22), p.text);
+    for (int i = TINT_FIRST; i < FILTER_COUNT; i++) {
+        D2D1_RECT_F r = TintRect(i);
+        bool sel = g_fs.type == i;
+        float m[3][3], o[3];
+        FilterMatrix(i, 1, m, o);
+        D2D1_COLOR_F c = i == TINT_CUSTOM ? Rgb(g_fs.tint) : D2D1::ColorF(m[0][0], m[1][1], m[2][2]);
+        D2D1_COLOR_F ink = 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b > 0.45f ? Bk(.8f) : Wh(.95f);
+        if (sel) Stroke(R(r.left - 4, r.top - 4, 52, 52), 10, Fade(p.accent, g_filterOn ? 1.0f : 0.55f), 2);
+        Fill(r, 6, c);
+        Stroke(r, 6, g_hover == i ? p.ctrl : p.cardBorder);
+        if (i == TINT_CUSTOM) {   // a plus: opens the colour picker
+            float x = r.left + 22, y = r.top + 22;
+            Fill(D2D1::RectF(x - 7, y - 1, x + 7, y + 1), 1, ink);
+            Fill(D2D1::RectF(x - 1, y - 7, x + 1, y + 7), 1, ink);
+        }
+    }
+
+    Text(L"Intensity", g_fBody, R(PAD, 576, 200, 22), p.text);
     swprintf_s(s, L"%d%%", g_fs.intensity);
-    Text(s, g_fBodyR, R(W - PAD - 100, 492, 100, 22), p.text);
+    Text(s, g_fBodyR, R(W - PAD - 100, 576, 100, 22), p.text);
     float v = g_fs.intensity / 100.0f, tx = kTrack0 + v * (kTrack1 - kTrack0);
     Fill(D2D1::RectF(kTrack0, kTrackY - 2, kTrack1, kTrackY + 2), 2, p.track);
     Fill(D2D1::RectF(kTrack0, kTrackY - 2, tx, kTrackY + 2), 2, p.accent);
@@ -268,15 +296,15 @@ static void Paint() {
     Circle(tx, kTrackY, 10, p.thumb);
     Circle(tx, kTrackY, g_press == E_SLIDER ? 5.f : g_hover == E_SLIDER ? 7.f : 6.f, p.accent);
 
-    Fill(D2D1::RectF(PAD, 562, W - PAD, 563), 0, p.divider);
-    Text(L"Turn on when I sign in", g_fBody, R(PAD, 575, 300, 30), p.text);
-    Toggle(p, R(W - PAD - 44, 579, 44, 22), g_fs.atLogin, g_hover == E_LOGIN);
-    Text(L"Schedule", g_fBody, R(PAD, 613, 300, 30), p.text);
-    Toggle(p, R(W - PAD - 44, 617, 44, 22), g_fs.schedule, g_hover == E_SCHED);
+    Fill(D2D1::RectF(PAD, 646, W - PAD, 647), 0, p.divider);
+    Text(L"Turn on when I sign in", g_fBody, R(PAD, 659, 300, 30), p.text);
+    Toggle(p, R(W - PAD - 44, 663, 44, 22), g_fs.atLogin, g_hover == E_LOGIN);
+    Text(L"Schedule", g_fBody, R(PAD, 697, 300, 30), p.text);
+    Toggle(p, R(W - PAD - 44, 701, 44, 22), g_fs.schedule, g_hover == E_SCHED);
     float a = g_fs.schedule ? 1.0f : 0.4f;
-    Text(L"From", g_fBody, R(PAD, 654, 40, 36), Fade(p.text2, a));
+    Text(L"From", g_fBody, R(PAD, 738, 40, 36), Fade(p.text2, a));
     TimeBox(p, kFrom, g_fs.from, E_FROM_DEC, E_FROM_INC);
-    Text(L"To", g_fBody, R(PAD + 206, 654, 26, 36), Fade(p.text2, a));
+    Text(L"To", g_fBody, R(PAD + 206, 738, 26, 36), Fade(p.text2, a));
     TimeBox(p, kTo, g_fs.to, E_TO_DEC, E_TO_INC);
     wchar_t f[32], t[32];
     TimeText(g_fs.from, f, 32);
@@ -284,9 +312,19 @@ static void Paint() {
     if (!g_fs.schedule) wcscpy_s(s, L"Comes on and goes off by itself at the times above, every day.");
     else if (g_fs.from == g_fs.to) wcscpy_s(s, L"Pick different on and off times.");
     else swprintf_s(s, L"On every day from %s to %s. You can still switch it by hand; the next scheduled time takes over again.", f, t);
-    Text(s, g_fSmall, R(PAD, 700, W - 2 * PAD, 36), p.text2);
-    Fill(D2D1::RectF(PAD, 742, W - PAD, 743), 0, p.divider);
-    Text(L"Blur", g_fBody, R(PAD, 750, 60, 32), p.text);
+    Text(s, g_fSmall, R(PAD, 784, W - 2 * PAD, 36), p.text2);
+    Fill(D2D1::RectF(PAD, 826, W - PAD, 827), 0, p.divider);
+    Text(L"Deeper blacks", g_fBody, R(PAD, 834, 100, 32), p.text);
+    float dx = kBTrack0 + g_deepStrength / 100.0f * (kBTrack1 - kBTrack0);
+    Fill(D2D1::RectF(kBTrack0, kDTrackY - 2, kBTrack1, kDTrackY + 2), 2, p.track);
+    Fill(D2D1::RectF(kBTrack0, kDTrackY - 2, dx, kDTrackY + 2), 2, p.accent);
+    Circle(dx, kDTrackY, 11, p.thumbBorder);
+    Circle(dx, kDTrackY, 10, p.thumb);
+    Circle(dx, kDTrackY, g_press == E_DEEP_SLIDER ? 5.f : g_hover == E_DEEP_SLIDER ? 7.f : 6.f, p.accent);
+    swprintf_s(s, L"%d%%", g_deepStrength);
+    Text(s, g_fBodyR, R(kBTrack1 + 16, 834, 44, 32), p.text);
+    Toggle(p, kDeep, g_deepOn, g_hover == E_DEEP);
+    Text(L"Blur", g_fBody, R(PAD, 878, 60, 32), p.text);
     float bv = g_blurStrength / 100.0f, bx = kBTrack0 + bv * (kBTrack1 - kBTrack0);
     Fill(D2D1::RectF(kBTrack0, kBTrackY - 2, kBTrack1, kBTrackY + 2), 2, p.track);
     Fill(D2D1::RectF(kBTrack0, kBTrackY - 2, bx, kBTrackY + 2), 2, p.accent);
@@ -294,12 +332,12 @@ static void Paint() {
     Circle(bx, kBTrackY, 10, p.thumb);
     Circle(bx, kBTrackY, g_press == E_BLUR_SLIDER ? 5.f : g_hover == E_BLUR_SLIDER ? 7.f : 6.f, p.accent);
     swprintf_s(s, L"%d%%", g_blurStrength);
-    Text(s, g_fBodyR, R(kBTrack1 + 16, 750, 44, 32), p.text);
+    Text(s, g_fBodyR, R(kBTrack1 + 16, 878, 44, 32), p.text);
     Toggle(p, kBlur, g_blurOn, g_hover == E_BLUR);
     if (g_hotkeyOk && g_blurKeyOk) swprintf_s(s, L"%s turns the filter on or off, %s the blur.", g_hotkeyName, g_blurKeyName);
     else if (g_hotkeyOk) swprintf_s(s, L"%s turns the filter on or off from anywhere.", g_hotkeyName);
     else wcscpy_s(s, L"Tip: the tray icon's menu turns the filter and the blur on or off.");
-    Text(s, g_fSmall, R(PAD, 788, W - 2 * PAD, 20), p.text2);
+    Text(s, g_fSmall, R(PAD, 916, W - 2 * PAD, 20), p.text2);
 
     if (g_rt->EndDraw() == D2DERR_RECREATE_TARGET) Discard();
 }
@@ -315,10 +353,31 @@ static void SliderTo(float x) {
     FilterSetOn(true, 0);   // live while dragging
 }
 
+// your own tint colour, in Windows' colour picker. Cancel leaves everything as it was
+static void PickTint() {
+    static COLORREF custom[16];
+    CHOOSECOLORW cc{sizeof(cc)};
+    cc.hwndOwner = g_panel;
+    cc.rgbResult = g_fs.tint;
+    cc.lpCustColors = custom;
+    cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+    if (!ChooseColorW(&cc)) return;
+    g_fs.tint = cc.rgbResult;
+    g_fs.type = TINT_CUSTOM;
+    FilterSave();
+    FilterSetOn(true, 300);
+    Invalidate();
+}
+
 static void BlurTo(int v) {
     BlurSetStrength(v);   // clamps to the cap
     if (!g_blurOn) BlurSetOn(true);
     if (g_filterChanged) g_filterChanged();
+}
+
+static void DeepSliderTo(float x) {
+    int v = std::clamp(int(std::lround((x - kBTrack0) / (kBTrack1 - kBTrack0) * 100)), 5, 100);
+    if (v != g_deepStrength || !g_deepOn) DeepSetStrength(v);
 }
 
 static void BlurSliderTo(float x) {
@@ -378,6 +437,7 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         float x = GET_X_LPARAM(l) * k, y = GET_Y_LPARAM(l) * k;
         if (g_press == E_SLIDER) { SliderTo(x); return 0; }
         if (g_press == E_BLUR_SLIDER) { BlurSliderTo(x); return 0; }
+        if (g_press == E_DEEP_SLIDER) { DeepSliderTo(x); return 0; }
         int e = Hit(x, y);
         if (e != g_hover) { g_hover = e; Invalidate(); }
         TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0};
@@ -392,19 +452,28 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int e = Hit(x, y);
         g_press = e;
         SetCapture(h);
-        if (e >= 0 && e < FILTER_COUNT) { g_fs.type = e; FilterSave(); FilterSetOn(true, 300); }
+        if (e == TINT_CUSTOM) PostMessageW(h, WM_PICKTINT, 0, 0);   // once this click is done with
+        else if (e >= 0 && e < FILTER_COUNT) { g_fs.type = e; FilterSave(); FilterSetOn(true, 300); }
         else if (e == E_MAIN) FilterSetOn(!g_filterOn, 300);
         else if (e == E_SLIDER) SliderTo(x);
         else if (e == E_BLUR) { BlurSetOn(!g_blurOn); if (g_filterChanged) g_filterChanged(); }
         else if (e == E_BLUR_SLIDER) BlurSliderTo(x);
+        else if (e == E_DEEP) DeepSetOn(!g_deepOn, 300);
+        else if (e == E_DEEP_SLIDER) DeepSliderTo(x);
         else if (e == E_LOGIN) { g_fs.atLogin = !g_fs.atLogin; FilterSave(); }
         else if (e == E_SCHED) { g_fs.schedule = !g_fs.schedule; FilterSave(); ScheduleFollow(400); }
         else if (e >= E_FROM_DEC && e <= E_TO_INC) { StepArrow(e); SetTimer(h, TM_REPEAT, 400, nullptr); }
         Invalidate();
         return 0;
     }
+    case WM_PICKTINT:
+        g_press = E_NONE;
+        ReleaseCapture();
+        PickTint();
+        return 0;
     case WM_LBUTTONUP:
         if (g_press == E_SLIDER) FilterSave();
+        if (g_press == E_DEEP_SLIDER) DeepSave();
         g_press = E_NONE;
         KillTimer(h, TM_REPEAT);
         ReleaseCapture();
@@ -429,6 +498,7 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             FilterSetOn(true, 0);
             FilterSave();
         } else if (e == E_BLUR_SLIDER || e == E_BLUR) BlurTo(g_blurStrength + 5 * steps);
+        else if (e == E_DEEP_SLIDER || e == E_DEEP) { DeepSetStrength(g_deepStrength + 5 * steps); DeepSave(); }
         else if (e == E_FROM || e == E_FROM_DEC || e == E_FROM_INC) StepTime(0, steps * minutes, false);
         else if (e == E_TO || e == E_TO_DEC || e == E_TO_INC) StepTime(1, steps * minutes, false);
         return 0;
@@ -443,9 +513,15 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_DESTROY:
         Discard();
+        g_fTitle.Reset(); g_fBody.Reset(); g_fBodyR.Reset(); g_fSmall.Reset(); g_fCard.Reset(); g_fTime.Reset(); g_fArrow.Reset();
+        g_dw.Reset();
+        g_d2d.Reset();
         g_panel = nullptr;
         g_hover = g_press = E_NONE;
         return 0;
+    case WM_NCDESTROY:
+        TrimMemory();   // closed: back to a tiny tray app
+        break;
     }
     return DefWindowProcW(h, m, w, l);
 }
