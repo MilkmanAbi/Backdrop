@@ -1,6 +1,6 @@
 # Backdrop
 
-> Just so you know, I made this literally just for myself. Claude coded most of it, tbh, I just needed to make my laptop not burn my retinas, wanted colour filters. Eh. 
+> Took me until v2.0.0 to get it perfect and working but it works!! Negligible CPU usage, tiny RAM footprint, working blur and a functional deeper black overlay!
 
 https://github.com/user-attachments/assets/982a6081-589e-4bf8-a705-9a0f701e1d26
 
